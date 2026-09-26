@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+# Fetches the caller's open Bitbucket Cloud pull requests and their build status.
+#
+# ALWAYS EXITS 0. Failure is described in the JSON payload's `state` and
+# `message` so the panel can say something true instead of guessing from an exit
+# code. The only thing that ever reaches stdout is one JSON document.
+#
+# Request budget is 1 + N: one call for the PR list, one status call per PR.
+# Both go through the conditional-request cache, so an unchanged poll costs a
+# 304 with no body.
+set -uo pipefail
+
+readonly SERVICE="omarchy-prbuilds"
+readonly BB_API="https://api.bitbucket.org/2.0"
+readonly CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/prbuilds"
+
+MAX_PRS=25
+PAUSE_IF_IDLE=0
+while (($#)); do
+  case "$1" in
+    --max) MAX_PRS="${2:-25}"; shift 2 ;;
+    --pause-if-idle) PAUSE_IF_IDLE=1; shift ;;
+    *) shift ;;
+  esac
+done
+
+REQUESTS=0
+WORKDIR=$(mktemp -d)
+trap 'rm -rf "$WORKDIR"' EXIT
+
+emit() {
+  local state="$1" message="$2" prs="${3:-[]}"
+  jq -nc --arg state "$state" --arg message "$message" \
+     --arg generatedAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+     --argjson requests "$REQUESTS" \
+     --argjson prs "$prs" \
+     '{state: $state, message: $message, generatedAt: $generatedAt,
+       requests: $requests, prs: $prs}'
+  exit 0
+}
+
+for tool in curl jq secret-tool sha256sum; do
+  command -v "$tool" >/dev/null 2>&1 ||
+    emit "error" "$tool was not found. Install it and try again."
+done
+
+# --- pause gate -------------------------------------------------------------
+# Checked before the credential is even read, so a locked session costs one
+# local D-Bus read and no network at all.
+#
+# `firstPartyServiceFor("omarchy.idle")` is not available to an ordinary
+# third-party bar widget - the shell gates that list on whole-bar replacements -
+# so lock and idle state come from logind directly.
+session_idle_or_locked() {
+  local sid out
+  sid="${XDG_SESSION_ID:-}"
+  [[ -z $sid ]] && sid=$(loginctl --value show-user "$USER" -p Display 2>/dev/null)
+  [[ -z $sid ]] && return 1
+  out=$(loginctl show-session "$sid" -p LockedHint -p IdleHint 2>/dev/null) || return 1
+  [[ $out == *"LockedHint=yes"* || $out == *"IdleHint=yes"* ]]
+}
+
+if ((PAUSE_IF_IDLE)) && session_idle_or_locked; then
+  emit "paused" "Session locked or idle; polling paused."
+fi
+
+# --- credential -------------------------------------------------------------
+
+STDERR_FILE="$WORKDIR/secret.err"
+CREDENTIAL=$(secret-tool lookup service "$SERVICE" 2>"$STDERR_FILE") || {
+  # A missing entry and an unreachable keyring both exit non-zero, but only the
+  # second explains itself on stderr. That is the only signal available, and
+  # telling them apart is what lets the panel say something true.
+  if [[ -s $STDERR_FILE ]]; then
+    emit "keyring-unavailable" "The system keyring did not answer. Check that gnome-keyring is running."
+  fi
+  emit "unconfigured" "No credential stored. Run: prbuilds-auth setup"
+}
+[[ -n $CREDENTIAL ]] || emit "unconfigured" "No credential stored. Run: prbuilds-auth setup"
+
+ACCOUNT=$(jq -r '.account   // ""' <<<"$CREDENTIAL")
+UUID=$(jq -r    '.uuid      // ""' <<<"$CREDENTIAL")
+WORKSPACE=$(jq -r '.workspace // ""' <<<"$CREDENTIAL")
+TOKEN=$(jq -r   '.token     // ""' <<<"$CREDENTIAL")
+
+[[ -n $ACCOUNT && -n $TOKEN && -n $UUID && -n $WORKSPACE ]] ||
+  emit "unconfigured" "The stored credential is incomplete. Run: prbuilds-auth setup"
+
+# The API wants the workspace SLUG. A display name such as "Example Org Inc"
+# builds a URL with spaces that curl rejects before Bitbucket ever sees it, so
+# catch it here where the message can name the actual problem.
+if [[ $WORKSPACE =~ [[:space:]] ]]; then
+  emit "unconfigured" "Stored workspace \"$WORKSPACE\" is a display name, not a slug. Run: prbuilds-auth setup"
+fi
+
+# curl's config parser treats \ and " specially inside a quoted value.
+curl_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+CURL_CONFIG="user = \"$(curl_escape "$ACCOUNT"):$(curl_escape "$TOKEN")\""
+
+mkdir -p "$CACHE" 2>/dev/null || true
+
+# --- conditional GET --------------------------------------------------------
+# Credentials reach curl through a config file on a pipe, never through an
+# argument, since anything in argv is readable by every process via ps.
+api_get() {
+  local url="$1" out="$2"
+  local key hdr tmp status etag_file body_file etag_args=()
+
+  key=$(printf '%s' "$url" | sha256sum | cut -c1-32)
+  etag_file="$CACHE/$key.etag"
+  body_file="$CACHE/$key.body"
+  hdr="$WORKDIR/$key.hdr"
+  tmp="$WORKDIR/$key.tmp"
+
+  if [[ -s $etag_file && -s $body_file ]]; then
+    etag_args=(--header "If-None-Match: $(<"$etag_file")")
+  fi
+
+  REQUESTS=$((REQUESTS + 1))
+  local rc=0
+  status=$(curl --silent --show-error --max-time 20 --globoff \
+    --proto '=https' --proto-redir '=https' --max-filesize 5000000 \
+    --config <(printf '%s\n' "$CURL_CONFIG") \
+    --header 'Accept: application/json' \
+    "${etag_args[@]}" \
+    --dump-header "$hdr" --output "$tmp" --write-out '%{http_code}' \
+    --url "$url" 2>"$WORKDIR/curl.err") || rc=$?
+  [[ -z $status ]] && status="000"
+  printf '%s' "$rc" > "$WORKDIR/last_rc"
+
+  case "$status" in
+    200)
+      # Store the validator explicitly rather than relying on --etag-save, whose
+      # behaviour on a 304 has varied across curl versions.
+      grep -i '^etag:' "$hdr" | head -1 | sed -E 's/^[Ee][Tt][Aa][Gg]:[[:space:]]*//' \
+        | tr -d '\r\n' > "$etag_file" 2>/dev/null || true
+      cp "$tmp" "$body_file" 2>/dev/null || true
+      cp "$tmp" "$out"
+      return 0 ;;
+    304)
+      cp "$body_file" "$out"
+      return 0 ;;
+    *)
+      printf '%s' "$status" > "$WORKDIR/last_status"
+      return 1 ;;
+  esac
+}
+
+http_reason() {
+  local s="${1:-000}"
+  local rc; rc=$(cat "$WORKDIR/last_rc" 2>/dev/null || printf '0')
+  case "$s" in
+    000)
+      # HTTP 000 means the request never completed, and curl's exit code is the
+      # only thing that says why. Reporting all of them as "check your network"
+      # sent a malformed-URL bug (a workspace display name with spaces in it)
+      # chasing a nonexistent connectivity problem.
+      case "$rc" in
+        3)  printf 'The stored workspace is not a valid URL component. Run: prbuilds-auth setup' ;;
+        6)  printf 'Could not resolve api.bitbucket.org (DNS).' ;;
+        7)  printf 'Could not connect to api.bitbucket.org.' ;;
+        28) printf 'Bitbucket timed out.' ;;
+        35|60|77) printf 'TLS failed talking to api.bitbucket.org.' ;;
+        *)  printf 'Request to api.bitbucket.org failed (curl %s).' "$rc" ;;
+      esac ;;
+    401) printf 'Bitbucket rejected the credential. Run: prbuilds-auth setup' ;;
+    403) printf 'Bitbucket refused the request (403). The token may lack pullrequest:read.' ;;
+    404) printf 'Bitbucket returned 404. Check the workspace name.' ;;
+    429) printf 'Bitbucket rate limit reached. Backing off.' ;;
+    *)   printf 'Bitbucket returned HTTP %s.' "$s" ;;
+  esac
+}
+
+# --- 1. the PR list ---------------------------------------------------------
+
+PR_FIELDS='values.id,values.title,values.draft,values.updated_on,values.source.branch.name,values.comment_count,values.task_count,values.participants.approved,values.participants.state,values.destination.branch.name,values.source.repository.full_name,values.source.repository.name,values.links.html.href,next'
+LIST_URL="$BB_API/workspaces/$WORKSPACE/pullrequests/$UUID?state=OPEN&pagelen=$MAX_PRS&fields=$PR_FIELDS"
+
+LIST_FILE="$WORKDIR/list.json"
+if ! api_get "$LIST_URL" "$LIST_FILE"; then
+  emit "error" "$(http_reason "$(cat "$WORKDIR/last_status" 2>/dev/null)")"
+fi
+
+jq -e . >/dev/null 2>&1 <"$LIST_FILE" ||
+  emit "error" "Bitbucket returned something that is not JSON."
+
+BASE_PRS=$(jq -c '[.values[]? | {
+    id: .id,
+    title: (.title // ""),
+    draft: (.draft // false),
+    updatedAt: (.updated_on // ""),
+    branch: (.source.branch.name // ""),
+    destBranch: (.destination.branch.name // ""),
+    repo: (.source.repository.full_name // ""),
+    repoName: (.source.repository.name // ""),
+    url: (.links.html.href // ""),
+    commentCount: (.comment_count // 0),
+    taskCount: (.task_count // 0),
+    approvals: ([.participants[]? | select(.approved == true)] | length),
+    changesRequested: ([.participants[]? | select(.state == "changes_requested")] | length),
+    unresolved: -1,
+    commentThreads: -1
+  }]' <"$LIST_FILE")
+
+COUNT=$(jq 'length' <<<"$BASE_PRS")
+((COUNT == 0)) && emit "ok" "" "[]"
+
+# --- 2. one status call per PR ---------------------------------------------
+
+COMMENT_FIELDS='values.deleted,values.resolution,values.parent.id,values.inline.path,size'
+STATUS_FIELDS='values.state,values.key,values.name,values.description,values.url,values.created_on,values.updated_on'
+ENRICHED="[]"
+DEGRADED=""
+
+for i in $(seq 0 $((COUNT - 1))); do
+  PR=$(jq -c ".[$i]" <<<"$BASE_PRS")
+  REPO=$(jq -r '.repo' <<<"$PR")
+  ID=$(jq -r '.id' <<<"$PR")
+
+  ST_FILE="$WORKDIR/st_$i.json"
+  if [[ -n $REPO ]] && api_get "$BB_API/repositories/$REPO/pullrequests/$ID/statuses?fields=$STATUS_FIELDS" "$ST_FILE"; then
+    STATUSES=$(jq -c '[.values[]?]' <"$ST_FILE" 2>/dev/null || printf '[]')
+  else
+    # A status call that fails leaves that PR without a build state rather than
+    # failing the whole run: a partial answer beats no answer.
+    STATUSES="[]"
+    DEGRADED="Some build statuses could not be fetched."
+  fi
+
+  # Unresolved comments are the one thing the list call cannot give us: it
+  # carries a TOTAL comment count, while resolution lives on each comment. Only
+  # fetch where there is something to resolve - a PR with no comments cannot
+  # have an unresolved one, so spending a request on it is pure waste.
+  UNRESOLVED=-1
+  THREADS=-1
+  CCOUNT=$(jq -r '.commentCount // 0' <<<"$PR")
+  if ((CCOUNT == 0)); then
+    UNRESOLVED=0
+    THREADS=0
+  elif [[ -n $REPO ]]; then
+    CM_FILE="$WORKDIR/cm_$i.json"
+    if api_get "$BB_API/repositories/$REPO/pullrequests/$ID/comments?pagelen=100&fields=$COMMENT_FIELDS" "$CM_FILE"; then
+      # A deleted comment is not outstanding, and a resolution object means the
+      # thread was closed.
+      # Bitbucket resolves THREADS, not comments: the resolution object lives on
+      # the thread root, and every reply inside it reports resolution null. So a
+      # resolved thread with one reply counted as one unresolved comment, which
+      # is how a PR Bitbucket calls "0 unresolved" showed up here as 1.
+      #
+      # Count thread roots (parent == null). General comments can be resolved
+      # too, so they are threads as well.
+      COUNTS=$(jq -c '[.values[]? | select((.deleted != true) and (.parent == null))]
+                      | {threads: length, unresolved: ([.[] | select(.resolution == null)] | length)}' \
+               <"$CM_FILE" 2>/dev/null || printf '{"threads":-1,"unresolved":-1}')
+      UNRESOLVED=$(jq -r '.unresolved' <<<"$COUNTS")
+      THREADS=$(jq -r '.threads' <<<"$COUNTS")
+    else
+      DEGRADED="Some comment counts could not be fetched."
+    fi
+  fi
+  PR=$(jq -c --argjson u "${UNRESOLVED:--1}" --argjson t "${THREADS:--1}" \
+        '.unresolved = $u | .commentThreads = $t' <<<"$PR")
+
+  ENRICHED=$(jq -c --argjson pr "$PR" --argjson st "$STATUSES" '
+    . + [ $pr + (
+      ($st | map(select(.state != null))
+          | sort_by(.updated_on // .created_on // "")
+          | last) as $b
+      | if $b == null then
+          {buildState: "", buildKey: "", buildName: "", buildDescription: "",
+           buildUrl: "", buildStartedAt: "", buildUpdatedAt: ""}
+        else
+          {buildState: ($b.state // ""), buildKey: ($b.key // ""),
+           buildName: ($b.name // ""), buildDescription: ($b.description // ""),
+           buildUrl: ($b.url // ""), buildStartedAt: ($b.created_on // ""),
+           buildUpdatedAt: ($b.updated_on // $b.created_on // "")}
+        end
+    ) ]' <<<"$ENRICHED")
+done
+
+emit "ok" "$DEGRADED" "$ENRICHED"

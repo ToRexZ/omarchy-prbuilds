@@ -1,0 +1,278 @@
+#!/usr/bin/env bash
+# Connects this machine to Bitbucket Cloud (and optionally Jenkins), once.
+#
+# The tokens go into the system keyring and nowhere else. They are never written
+# to a file, never exported, never logged, and never passed as a command line
+# argument, since anything in argv is readable by every process on this machine
+# through ps. Credentials reach curl through a config file supplied on a pipe.
+#
+# The site, account, workspace and Jenkins base URL are not secrets, but they are
+# stored as part of the same keyring document so the credential stays a single
+# object with a single writer. Nothing has to be kept in sync with shell.json,
+# and the plugin can never hold half a credential.
+set -euo pipefail
+
+readonly SERVICE="omarchy-prbuilds"
+readonly LABEL="Omarchy PR Builds"
+readonly BB_API="https://api.bitbucket.org/2.0"
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+
+require() {
+  command -v "$1" >/dev/null 2>&1 ||
+    die "$1 was not found. Install it and run this again."
+}
+
+# curl's config parser treats \ and " specially inside a quoted value. Escaping
+# both means a token containing either cannot terminate the value early or be
+# silently mangled.
+curl_escape() {
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+api_probe() {
+  local email="$1" token="$2" url="$3" out="$4" status
+  status=$(curl --silent --show-error --max-time 20 --globoff \
+    --proto '=https' --proto-redir '=https' --max-filesize 1000000 \
+    --config <(printf 'user = "%s:%s"\n' "$(curl_escape "$email")" "$(curl_escape "$token")") \
+    --header 'Accept: application/json' \
+    --output "$out" --write-out '%{http_code}' \
+    --url "$url" 2>/dev/null) || status="000"
+  printf '%s' "$status"
+}
+
+credential_json() {
+  secret-tool lookup service "$SERVICE" 2>/dev/null || true
+}
+
+read_secret() {
+  local prompt="$1" __var="$2" value=""
+  printf '%s' "$prompt" >&2
+  IFS= read -rs value
+  printf '\n' >&2
+  printf -v "$__var" '%s' "$value"
+}
+
+read_plain() {
+  local prompt="$1" __var="$2" fallback="${3:-}" value=""
+  if [[ -n $fallback ]]; then
+    printf '%s [%s]: ' "$prompt" "$fallback" >&2
+  else
+    printf '%s: ' "$prompt" >&2
+  fi
+  IFS= read -r value
+  [[ -z $value ]] && value="$fallback"
+  printf -v "$__var" '%s' "$value"
+}
+
+cmd_setup() {
+  require curl; require jq; require secret-tool
+
+  local email token
+  read_plain "Atlassian account email" email "${USER_EMAIL:-you@example.com}"
+  [[ -n $email ]] || die "An account email is required."
+
+  printf '\n' >&2
+  printf 'Create the token at https://id.atlassian.com/manage-profile/security/api-tokens\n' >&2
+  printf 'Use "Create API token with scopes", pick Bitbucket, and select:\n' >&2
+  printf '  read:user:bitbucket          identifies you\n' >&2
+  printf '  read:pullrequest:bitbucket   the pull requests and their build statuses\n' >&2
+  printf 'An UNSCOPED token is rejected with a 401. App passwords no longer work.\n\n' >&2
+  read_secret "Atlassian API token (input hidden): " token
+  [[ -n $token ]] || die "An API token is required."
+
+  # Validate before storing, so a typo never leaves a broken credential behind.
+  printf '\nChecking the token against %s/user ...\n' "$BB_API" >&2
+  local body status
+  body=$(mktemp); trap 'rm -f "$body"' RETURN
+  status=$(api_probe "$email" "$token" "$BB_API/user" "$body")
+
+  case "$status" in
+    200) : ;;
+    401|403)
+      # Bitbucket puts a specific reason in the body, and hiding it turns a
+      # two-second fix into a guessing game. The body carries no credential.
+      local detail
+      detail=$(jq -r '.error.message // .error.detail // empty' <"$body" 2>/dev/null)
+      [[ -z $detail ]] && detail=$(head -c 300 "$body" 2>/dev/null)
+      printf '\nBitbucket rejected the credential (HTTP %s).\n' "$status" >&2
+      [[ -n $detail ]] && printf '  Bitbucket said: %s\n' "$detail" >&2
+      cat >&2 <<'HINT'
+
+  The usual cause is a token created WITHOUT scopes. The plain "Create API
+  token" button makes an unscoped token, and Bitbucket rejects those outright.
+
+  Go back to id.atlassian.com and use "Create API token with scopes", choose
+  Bitbucket as the app, then select:
+
+      read:user:bitbucket          identifies you (the /2.0/user check above)
+      read:pullrequest:bitbucket   the pull requests and their build statuses
+
+  These two are independent: read:pullrequest:bitbucket does NOT imply
+  read:repository:bitbucket, and read:repository:bitbucket on its own gives no
+  pull request access at all. This plugin only needs the two above.
+
+HINT
+      exit 1
+      ;;
+    000) die "Could not reach $BB_API. Check your network." ;;
+    *)   die "Unexpected response from Bitbucket: HTTP $status" ;;
+  esac
+
+  local uuid account_id nickname
+  uuid=$(jq -r '.uuid // ""' <"$body")
+  account_id=$(jq -r '.account_id // ""' <"$body")
+  nickname=$(jq -r '.nickname // .display_name // ""' <"$body")
+  [[ -n $uuid ]] || die "Bitbucket did not return an account uuid."
+  printf 'Authenticated as %s %s\n' "$nickname" "$uuid" >&2
+
+  # --- workspace ------------------------------------------------------------
+  # The API wants the workspace SLUG, not its display name. A name like
+  # "Example Org Inc" builds a URL with spaces, which curl rejects outright
+  # long before Bitbucket ever sees it - so resolve it here rather than storing
+  # something that can only fail later.
+  local wsbody
+  wsbody=$(mktemp); trap 'rm -f "$body" "$wsbody"' RETURN
+  local wsstatus
+  wsstatus=$(api_probe "$email" "$token" \
+    "$BB_API/workspaces?role=member&pagelen=100&fields=values.slug,values.name" "$wsbody")
+
+  local slugs=() default_slug=""
+  if [[ $wsstatus == "200" ]]; then
+    mapfile -t slugs < <(jq -r '.values[]?.slug // empty' <"$wsbody")
+    printf '\nWorkspaces you belong to:\n' >&2
+    jq -r '.values[]? | "  \(.slug)   (\(.name))"' <"$wsbody" >&2
+    default_slug="${slugs[0]:-}"
+  else
+    printf '\nCould not list your workspaces (HTTP %s); enter the slug by hand.\n' "$wsstatus" >&2
+  fi
+
+  local workspace
+  read_plain "Bitbucket workspace slug" workspace "$default_slug"
+  [[ -n $workspace ]] || die "A workspace is required."
+
+  if ((${#slugs[@]} > 0)); then
+    local matched=""
+    for s in "${slugs[@]}"; do [[ $workspace == "$s" ]] && matched="$s" && break; done
+    if [[ -z $matched ]]; then
+      # Accept the display name too, and convert it, rather than storing a
+      # value that is guaranteed to produce a malformed URL.
+      matched=$(jq -r --arg n "$workspace" \
+        '.values[]? | select((.name // "") == $n) | .slug' <"$wsbody" | head -1)
+      if [[ -n $matched ]]; then
+        printf 'Using slug "%s" for "%s".\n' "$matched" "$workspace" >&2
+      else
+        printf 'Not one of your workspaces: %s\n' "$workspace" >&2
+        die "Pick one of: ${slugs[*]}"
+      fi
+    fi
+    workspace="$matched"
+  elif [[ $workspace =~ [[:space:]] ]]; then
+    die "A workspace slug cannot contain spaces. \"$workspace\" looks like a display name."
+  fi
+
+  # Preserve any Jenkins fields already stored, so re-running setup for a
+  # rotated Bitbucket token does not silently drop the Jenkins credential.
+  local existing jenkins_base jenkins_user jenkins_token
+  existing=$(credential_json)
+  jenkins_base=$(printf '%s' "$existing"  | jq -r '.jenkinsBase  // ""' 2>/dev/null || true)
+  jenkins_user=$(printf '%s' "$existing"  | jq -r '.jenkinsUser  // ""' 2>/dev/null || true)
+  jenkins_token=$(printf '%s' "$existing" | jq -r '.jenkinsToken // ""' 2>/dev/null || true)
+
+  # jq builds the document so a token containing a quote or a backslash cannot
+  # produce malformed JSON, and the result is piped straight into the keyring
+  # without ever touching a file or an argument.
+  jq -nc \
+    --arg account "$email" \
+    --arg uuid "$uuid" \
+    --arg accountId "$account_id" \
+    --arg workspace "$workspace" \
+    --rawfile token <(printf '%s' "$token") \
+    --arg jenkinsBase "$jenkins_base" \
+    --arg jenkinsUser "$jenkins_user" \
+    --rawfile jenkinsToken <(printf '%s' "$jenkins_token") \
+    '{account: $account, uuid: $uuid, accountId: $accountId, workspace: $workspace,
+      token: ($token | rtrimstr("\n")),
+      jenkinsBase: $jenkinsBase, jenkinsUser: $jenkinsUser,
+      jenkinsToken: ($jenkinsToken | rtrimstr("\n"))}' |
+    secret-tool store --label="$LABEL" service "$SERVICE" account "$email"
+
+  printf 'Stored workspace "%s" in the keyring under service=%s.\n' "$workspace" "$SERVICE" >&2
+}
+
+cmd_jenkins() {
+  require jq; require secret-tool
+
+  local existing
+  existing=$(credential_json)
+  [[ -n $existing ]] || die "Run 'prbuilds-auth setup' first."
+
+  local base user token
+  read_plain "Jenkins base URL" base "$(printf '%s' "$existing" | jq -r '.jenkinsBase // "https://jenkins.example.com"')"
+  read_plain "Jenkins username" user "$(printf '%s' "$existing" | jq -r '.jenkinsUser // ""')"
+  read_secret "Jenkins API token (input hidden): " token
+
+  printf '%s' "$existing" | jq -c \
+    --arg base "$base" --arg user "$user" \
+    --rawfile token <(printf '%s' "$token") \
+    '.jenkinsBase = $base | .jenkinsUser = $user | .jenkinsToken = ($token | rtrimstr("\n"))' |
+    secret-tool store --label="$LABEL" service "$SERVICE" \
+      account "$(printf '%s' "$existing" | jq -r '.account')"
+
+  printf 'Jenkins credential stored.\n' >&2
+}
+
+cmd_status() {
+  require jq
+  command -v secret-tool >/dev/null 2>&1 || { printf 'secret-tool is not installed.\n'; exit 1; }
+
+  local stderr_file status=0 cred
+  stderr_file=$(mktemp); trap 'rm -f "$stderr_file"' RETURN
+  cred=$(secret-tool lookup service "$SERVICE" 2>"$stderr_file") || status=$?
+
+  if ((status != 0)); then
+    # Both a missing entry and an unreachable keyring exit non-zero, but only the
+    # second one explains itself on stderr. That is the only signal available,
+    # and telling them apart is what lets the panel say something true.
+    if [[ -s $stderr_file ]]; then
+      printf 'keyring-unavailable: %s\n' "$(cat "$stderr_file")"
+    else
+      printf 'unconfigured: no credential stored for service=%s\n' "$SERVICE"
+    fi
+    exit 1
+  fi
+
+  printf '%s' "$cred" | jq -r '
+    "configured",
+    "  account:   \(.account)",
+    "  uuid:      \(.uuid)",
+    "  workspace: \(.workspace)",
+    "  bitbucket: " + (if (.token      // "") == "" then "MISSING" else "set" end),
+    "  jenkins:   " + (if (.jenkinsToken // "") == "" then "not configured"
+                       else "\(.jenkinsUser)@\(.jenkinsBase)" end)'
+}
+
+cmd_clear() {
+  require secret-tool
+  secret-tool clear service "$SERVICE" && printf 'Credential removed.\n' >&2
+}
+
+usage() {
+  cat >&2 <<'USAGE'
+prbuilds-auth — manage the PR Builds credential
+
+  prbuilds-auth setup     Store the Bitbucket account, workspace and API token
+  prbuilds-auth jenkins   Add or replace the Jenkins base URL, user and token
+  prbuilds-auth status    Report what is stored (never prints a secret)
+  prbuilds-auth clear     Remove the credential from the keyring
+USAGE
+  exit 1
+}
+
+case "${1:-}" in
+  setup)   cmd_setup ;;
+  jenkins) cmd_jenkins ;;
+  status)  cmd_status ;;
+  clear)   cmd_clear ;;
+  *)       usage ;;
+esac

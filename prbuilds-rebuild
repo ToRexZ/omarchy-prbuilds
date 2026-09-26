@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Queues a fresh build of one pull request's Jenkins job.
+#
+# This is the only thing in this plugin that WRITES anywhere. It always exits 0
+# and reports through JSON like the others, but unlike the others a successful
+# run consumes shared build agents, so the caller is expected to have confirmed
+# with the user first. --dry-run performs every step except the POST.
+set -uo pipefail
+
+readonly SERVICE="omarchy-prbuilds"
+
+BUILD_URL=""
+DRY_RUN=0
+while (($#)); do
+  case "$1" in
+    --build-url) BUILD_URL="${2:-}"; shift 2 ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    *) shift ;;
+  esac
+done
+
+WORKDIR=$(mktemp -d)
+trap 'rm -rf "$WORKDIR"' EXIT
+
+emit() {
+  jq -nc --arg state "$1" --arg message "$2" --arg jobUrl "${3:-}" --arg queue "${4:-}" \
+    '{state: $state, message: $message, jobUrl: $jobUrl, queue: $queue}'
+  exit 0
+}
+
+for tool in curl jq secret-tool; do
+  command -v "$tool" >/dev/null 2>&1 || emit "error" "$tool was not found."
+done
+[[ -n $BUILD_URL ]] || emit "error" "No build URL was given."
+
+CREDENTIAL=$(secret-tool lookup service "$SERVICE" 2>/dev/null) ||
+  emit "unconfigured" "No credential stored. Run: prbuilds-auth setup"
+J_USER=$(jq -r '.jenkinsUser  // ""' <<<"$CREDENTIAL")
+J_TOKEN=$(jq -r '.jenkinsToken // ""' <<<"$CREDENTIAL")
+[[ -n $J_USER && -n $J_TOKEN ]] ||
+  emit "unconfigured" "No Jenkins credential. Run: prbuilds-auth jenkins"
+
+curl_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+CURL_CONFIG="user = \"$(curl_escape "$J_USER"):$(curl_escape "$J_TOKEN")\""
+COOKIES="$WORKDIR/cookies"
+
+# Bitbucket stores the build link as .../job/PR-123/3/display/redirect. Strip
+# the redirect suffix and then the build number to get the job the new build is
+# queued against.
+JOB_URL="${BUILD_URL%/}"
+JOB_URL="${JOB_URL%/display/redirect}"
+JOB_URL="${JOB_URL%/}"
+JOB_URL="$(printf '%s' "$JOB_URL" | sed -E 's#/[0-9]+$##')"
+[[ $JOB_URL == https://* ]] || emit "error" "Could not derive a job URL from $BUILD_URL"
+
+# The token reaches curl through a config file on a pipe, and the process
+# substitution stays inline: a /dev/fd path captured into a variable is dead by
+# the time a later command runs.
+jcurl() {
+  curl --silent --show-error --max-time 15 --connect-timeout 5 --globoff \
+    --proto '=https' --proto-redir '=https' \
+    --config <(printf '%s\n' "$CURL_CONFIG") \
+    --cookie-jar "$COOKIES" --cookie "$COOKIES" "$@"
+}
+
+# Refuse to pile a second build on top of one already waiting.
+STATE_FILE="$WORKDIR/job.json"
+STATUS=$(jcurl --header 'Accept: application/json' --output "$STATE_FILE" \
+  --write-out '%{http_code}' --url "$JOB_URL/api/json?tree=name,buildable,inQueue" 2>/dev/null) || STATUS="000"
+
+case "$STATUS" in
+  200) : ;;
+  000) emit "unreachable" "Jenkins is unreachable. It is reachable on the VPN only." "$JOB_URL" ;;
+  401|403) emit "unauthorized" "Jenkins rejected the token. Run: prbuilds-auth jenkins" "$JOB_URL" ;;
+  404) emit "not-found" "That job no longer exists on Jenkins." "$JOB_URL" ;;
+  *) emit "error" "Jenkins returned HTTP $STATUS for the job." "$JOB_URL" ;;
+esac
+
+jq -e '.buildable == true' >/dev/null 2>&1 <"$STATE_FILE" ||
+  emit "not-buildable" "Jenkins says this job is not buildable." "$JOB_URL"
+if jq -e '.inQueue == true' >/dev/null 2>&1 <"$STATE_FILE"; then
+  emit "already-queued" "A build for this pull request is already queued." "$JOB_URL"
+fi
+
+# Jenkins requires a CSRF crumb on POST. It is bound to the session, so the
+# crumb fetch and the POST share a cookie jar.
+CRUMB_FILE="$WORKDIR/crumb.json"
+CSTATUS=$(jcurl --header 'Accept: application/json' --output "$CRUMB_FILE" \
+  --write-out '%{http_code}' --url "${JOB_URL%%/job/*}/crumbIssuer/api/json" 2>/dev/null) || CSTATUS="000"
+
+CRUMB=""; CRUMB_FIELD="Jenkins-Crumb"
+if [[ $CSTATUS == "200" ]]; then
+  CRUMB=$(jq -r '.crumb // ""' <"$CRUMB_FILE")
+  CRUMB_FIELD=$(jq -r '.crumbRequestField // "Jenkins-Crumb"' <"$CRUMB_FILE")
+fi
+# A Jenkins with CSRF disabled returns 404 here; that is not an error, it just
+# means no crumb header is needed.
+[[ $CSTATUS == "200" || $CSTATUS == "404" ]] ||
+  emit "error" "Could not obtain a CSRF crumb (HTTP $CSTATUS)." "$JOB_URL"
+
+if ((DRY_RUN)); then
+  emit "dry-run" "Would POST $JOB_URL/build (crumb $([[ -n $CRUMB ]] && echo obtained || echo 'not required'))" "$JOB_URL"
+fi
+
+# The job carries no parameter definitions, so plain /build is correct;
+# buildWithParameters would 400 here.
+HDRS="$WORKDIR/post.hdr"
+PSTATUS=$(jcurl --request POST \
+  ${CRUMB:+--header "$CRUMB_FIELD: $CRUMB"} \
+  --dump-header "$HDRS" --output /dev/null --write-out '%{http_code}' \
+  --url "$JOB_URL/build?delay=0sec" 2>/dev/null) || PSTATUS="000"
+
+QUEUE=$(grep -i '^location:' "$HDRS" 2>/dev/null | head -1 | sed -E 's/^[Ll]ocation:[[:space:]]*//' | tr -d '\r\n')
+
+case "$PSTATUS" in
+  201|200|302) emit "ok" "Build queued." "$JOB_URL" "$QUEUE" ;;
+  401|403) emit "unauthorized" "Jenkins refused the build (HTTP $PSTATUS). The token may lack Build permission." "$JOB_URL" ;;
+  409) emit "already-queued" "Jenkins says a build is already queued." "$JOB_URL" ;;
+  000) emit "unreachable" "Lost contact with Jenkins while queueing." "$JOB_URL" ;;
+  *) emit "error" "Jenkins returned HTTP $PSTATUS when queueing the build." "$JOB_URL" ;;
+esac

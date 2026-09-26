@@ -1,0 +1,164 @@
+{
+  "schemaVersion": 1,
+  "id": "vhr.prbuilds",
+  "name": "PR Builds",
+  "version": "0.1.0",
+  "author": "vhr",
+  "license": "MIT",
+  "description": "Build status for your open Bitbucket pull requests, with the reason a build failed.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "PR Builds",
+    "description": "Click: pull request panel. Middle click: refresh.",
+    "category": "Development",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "pollFastSeconds": 75,
+      "pollSlowMinutes": 12,
+      "progressPollSeconds": 3,
+      "notifyOn": "all",
+      "maxPrs": 25,
+      "logTailLines": 12,
+      "jiraSite": "",
+      "vpnConnection": "",
+      "pauseWhenLocked": true,
+      "idlePauseSeconds": 150,
+      "groupBy": "target",
+      "panelWidth": 820,
+      "allowRebuild": true
+    },
+    "schema": [
+      {
+        "key": "pollFastSeconds",
+        "type": "integer",
+        "label": "Poll interval while building (seconds)",
+        "description": "How often to re-check while at least one build is in progress. Below 30s you are mostly paying for 304s.",
+        "min": 30,
+        "max": 600,
+        "step": 15,
+        "defaultValue": 75
+      },
+      {
+        "key": "pollSlowMinutes",
+        "type": "integer",
+        "label": "Poll interval when settled (minutes)",
+        "description": "How often to re-check when nothing is building. This is what bounds overnight traffic.",
+        "min": 1,
+        "max": 120,
+        "step": 1,
+        "defaultValue": 12
+      },
+      {
+        "key": "progressPollSeconds",
+        "type": "integer",
+        "label": "Live progress refresh (seconds)",
+        "description": "How often to re-read a running build's step and container count. Only polls while the panel is open with that build's row expanded, and never stacks requests: the next one starts after the last returns.",
+        "min": 1,
+        "max": 30,
+        "step": 1,
+        "defaultValue": 3
+      },
+      {
+        "key": "notifyOn",
+        "type": "enum",
+        "label": "Notify on",
+        "description": "all = every build completion. failures = only builds that end red. transitions = only pass-to-fail and fail-to-pass. never = silent.",
+        "options": [
+          "all",
+          "failures",
+          "transitions",
+          "never"
+        ],
+        "defaultValue": "all"
+      },
+      {
+        "key": "maxPrs",
+        "type": "integer",
+        "label": "Maximum pull requests",
+        "description": "Caps the list, and with it the per-poll request count, which is 1 + one call per pull request.",
+        "min": 1,
+        "max": 50,
+        "step": 1,
+        "defaultValue": 25
+      },
+      {
+        "key": "logTailLines",
+        "type": "integer",
+        "label": "Log tail lines",
+        "description": "How many trailing log lines to show when no error pattern is recognised.",
+        "min": 3,
+        "max": 60,
+        "step": 1,
+        "defaultValue": 12
+      },
+      {
+        "key": "groupBy",
+        "type": "enum",
+        "label": "Group pull requests by",
+        "description": "target = headings per destination branch (dev, alpha/...), with stacked pull requests nested under the one they build on. state = headings per build result. none = a single flat list. Nesting only applies to target, because a parent and its child can otherwise land in different groups.",
+        "options": [
+          "target",
+          "state",
+          "none"
+        ],
+        "defaultValue": "target"
+      },
+      {
+        "key": "panelWidth",
+        "type": "integer",
+        "label": "Panel width (px)",
+        "description": "Maximum width of the popup. Wider fits more of each pull request title on one line before it wraps. Clamped to the screen.",
+        "min": 360,
+        "max": 1400,
+        "step": 20,
+        "defaultValue": 820
+      },
+      {
+        "key": "jiraSite",
+        "type": "string",
+        "label": "Jira site URL",
+        "description": "Base URL for issue links, e.g. https://example.atlassian.net. Empty hides the Jira button. Issue keys are read from the branch name; no Jira requests are made.",
+        "defaultValue": ""
+      },
+      {
+        "key": "allowRebuild",
+        "type": "boolean",
+        "label": "Allow triggering rebuilds",
+        "description": "Shows a Rebuild button on failed and aborted pull requests. This is the only action in this widget that writes anywhere: it queues a real build on shared agents. The button always asks for a second click before it fires.",
+        "defaultValue": true
+      },
+      {
+        "key": "vpnConnection",
+        "type": "string",
+        "label": "VPN connection name",
+        "description": "NetworkManager connection to offer when Jenkins is unreachable, e.g. MyVPN. Empty hides the connect button.",
+        "defaultValue": ""
+      },
+      {
+        "key": "idlePauseSeconds",
+        "type": "integer",
+        "label": "Pause after idle (seconds)",
+        "description": "Polling and the live build timer stop once the session has been idle this long. Match your screensaver timeout. Ignored when the pause setting below is off.",
+        "min": 30,
+        "max": 3600,
+        "step": 30,
+        "defaultValue": 150
+      },
+      {
+        "key": "pauseWhenLocked",
+        "type": "boolean",
+        "label": "Pause polling when the session is locked",
+        "description": "Stops background requests while the screen is locked or the session is idle.",
+        "defaultValue": true
+      }
+    ]
+  }
+}

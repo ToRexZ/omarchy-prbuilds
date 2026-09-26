@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# Reports where a RUNNING Jenkins build currently is.
+#
+# Deliberately not a mode of prbuilds-detail: that script answers "why did this
+# fail", picks the FAILED stage, and caches so an off-VPN reopen still says
+# something useful. This one answers "where is it now" — it picks the
+# IN_PROGRESS stage and must NEVER cache, because a stale container count is a
+# lie that looks exactly like a fresh one.
+#
+# ALWAYS EXITS 0; the state lives in the JSON. Parsing the container block does
+# NOT happen here - it happens in Progress.js, so it is node-testable.
+#
+# Called every few seconds while a row is open, so every request is small and
+# every timeout is short: the log tail is fetched by byte offset rather than
+# with consoleText, which on a 42-container mono build is megabytes.
+set -uo pipefail
+
+readonly SERVICE="omarchy-prbuilds"
+# Enough for several repaints of a 42-service block, including the ANSI the
+# spinner leaves behind. Costing one of these every poll is the whole reason
+# this is a byte window and not the console.
+readonly WINDOW=49152
+
+BUILD_URL=""
+EXPECTED_STAGES=""
+while (($#)); do
+  case "$1" in
+    --build-url) BUILD_URL="${2:-}"; shift 2 ;;
+    # Passed back by the caller once known, so the steady-state poll costs one
+    # request fewer. The total cannot change within a build.
+    --expected-stages) EXPECTED_STAGES="${2:-}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+WORKDIR=$(mktemp -d)
+trap 'rm -rf "$WORKDIR"' EXIT
+
+emit() {
+  local state="$1" message="$2" log="${3:-}" stage="${4:-}"
+  local step="${5:-0}" step_total="${6:-0}" building="${7:-false}" result="${8:-}"
+  jq -nc --arg state "$state" --arg message "$message" --arg buildUrl "$BUILD_URL" \
+     --arg stage "$stage" --arg result "$result" \
+     --argjson step "${step:-0}" --argjson stepTotal "${step_total:-0}" \
+     --argjson building "$building" \
+     --rawfile log <(printf '%s' "$log") \
+     '{state: $state, message: $message, buildUrl: $buildUrl, stage: $stage,
+       step: $step, stepTotal: $stepTotal, building: $building, result: $result,
+       log: $log}'
+  exit 0
+}
+
+for tool in curl jq secret-tool; do
+  command -v "$tool" >/dev/null 2>&1 || emit "error" "$tool was not found."
+done
+[[ -n $BUILD_URL ]] || emit "error" "No build URL was given."
+
+CREDENTIAL=$(secret-tool lookup service "$SERVICE" 2>/dev/null) ||
+  emit "unconfigured" "No credential stored. Run: prbuilds-auth setup"
+
+J_USER=$(jq -r '.jenkinsUser  // ""' <<<"$CREDENTIAL")
+J_TOKEN=$(jq -r '.jenkinsToken // ""' <<<"$CREDENTIAL")
+
+curl_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+CURL_CONFIG=""
+if [[ -n $J_USER && -n $J_TOKEN ]]; then
+  CURL_CONFIG="user = \"$(curl_escape "$J_USER"):$(curl_escape "$J_TOKEN")\""
+fi
+
+BUILD_URL="${BUILD_URL%/}"
+BUILD_URL="${BUILD_URL%/display/redirect}"
+BASE="${BUILD_URL%/}/"
+# .../job/example-monorepo/job/PR-123/45/  ->  .../job/example-monorepo/job/PR-123/
+JOB_BASE="${BASE%/*/}/"
+
+# The --config process substitution MUST stay inline in each curl invocation;
+# see the long note in prbuilds-detail for what happens when it is hoisted.
+jget() {
+  local url="$1" out="$2" status rc=0
+  status=$(curl --silent --show-error --max-time 6 --connect-timeout 3 --globoff \
+    --proto '=https' --proto-redir '=https' --max-filesize 8000000 \
+    --config <(printf '%s\n' "$CURL_CONFIG") \
+    --header 'Accept: application/json' \
+    --output "$out" --write-out '%{http_code}' --url "$url" 2>/dev/null) || rc=$?
+  [[ -z $status ]] && status="000"
+  printf '%s' "$status"
+}
+
+jhead() {
+  curl --silent --show-error --head --max-time 6 --connect-timeout 3 --globoff \
+    --proto '=https' --proto-redir '=https' \
+    --config <(printf '%s\n' "$CURL_CONFIG") \
+    --url "$1" 2>/dev/null
+}
+
+# --- which step ------------------------------------------------------------
+
+WF="$WORKDIR/wf.json"
+STATUS=$(jget "${BASE}wfapi/describe" "$WF")
+case "$STATUS" in
+  200) : ;;
+  000) emit "unreachable" "Jenkins is unreachable. It is reachable on the VPN only." ;;
+  401|403) emit "unauthorized" "Jenkins rejected the stored token. Run: prbuilds-auth jenkins" ;;
+  404) emit "not-found" "That build no longer exists on Jenkins." ;;
+  *) emit "unreachable" "Jenkins returned HTTP $STATUS." ;;
+esac
+
+BUILDING=$(jq -r 'if (.status // "") == "IN_PROGRESS" then "true" else "false" end' <"$WF")
+RESULT=$(jq -r '.status // ""' <"$WF")
+
+# The running stage, and its 1-based position. Between stages nothing is
+# IN_PROGRESS, so fall back to the last one that started rather than blanking.
+read -r STEP STAGE_NAME < <(jq -r '
+  ([.stages[]? | .name]) as $names
+  | ([.stages[]? | .status] | index("IN_PROGRESS")) as $i
+  | (if $i == null then (($names | length) - 1) else $i end) as $j
+  | if ($names | length) == 0 then "0 " else "\($j + 1) \($names[$j])" end' <"$WF")
+STAGE_NAME="${STAGE_NAME:-}"
+[[ $STEP =~ ^[0-9]+$ ]] || STEP=0
+
+# wfapi/describe only lists stages that have STARTED, so its own count grows as
+# the build runs and would render as "4/4" the whole way through.
+#
+# The denominator therefore comes from the last SUCCESSFUL build, not the last
+# completed one: only a build that went green is guaranteed to have run the
+# whole Jenkinsfile. A build that failed at stage 4 of 6 reports 4, and
+# "Step 4/4" on a build that is still going is worse than no denominator at
+# all. A PR that has never passed simply gets "Step 4".
+STEP_TOTAL=0
+if [[ -n $EXPECTED_STAGES && $EXPECTED_STAGES =~ ^[0-9]+$ ]]; then
+  STEP_TOTAL="$EXPECTED_STAGES"
+else
+  PREV="$WORKDIR/prev.json"
+  if [[ "$(jget "${JOB_BASE}lastSuccessfulBuild/wfapi/describe" "$PREV")" == "200" ]]; then
+    STEP_TOTAL=$(jq -r '[.stages[]?] | length' <"$PREV" 2>/dev/null)
+    [[ $STEP_TOTAL =~ ^[0-9]+$ ]] || STEP_TOTAL=0
+  fi
+fi
+# A previous build that died early has fewer stages than this one has already
+# reached. Claiming "6/4" is worse than claiming nothing.
+((STEP_TOTAL > 0 && STEP > STEP_TOTAL)) && STEP_TOTAL=0
+
+# --- the tail of the log ----------------------------------------------------
+
+SIZE=$(jhead "${BASE}logText/progressiveText?start=0" |
+       tr -d '\r' | awk -F': *' 'tolower($1) == "x-text-size" { print $2 }' | tail -n1)
+[[ $SIZE =~ ^[0-9]+$ ]] || SIZE=0
+
+LOG=""
+if ((SIZE > 0)); then
+  OFFSET=$((SIZE > WINDOW ? SIZE - WINDOW : 0))
+  TAIL="$WORKDIR/tail.txt"
+  [[ "$(jget "${BASE}logText/progressiveText?start=$OFFSET" "$TAIL")" == "200" ]] &&
+    LOG=$(cat "$TAIL")
+fi
+
+emit "ok" "" "$LOG" "$STAGE_NAME" "$STEP" "$STEP_TOTAL" "$BUILDING" "$RESULT"

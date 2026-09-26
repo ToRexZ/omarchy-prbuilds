@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# Fetches enough of one Jenkins build's log to explain why it failed.
+#
+# ALWAYS EXITS 0; the state lives in the JSON. Distillation deliberately does
+# NOT happen here - it happens in Distill.js, so it is node-testable and a
+# rendering change needs no bash edit.
+#
+# Jenkins is reachable over the VPN only, so every timeout here is short: an
+# off-VPN call must fail fast rather than hang the panel open on a spinner.
+set -uo pipefail
+
+readonly SERVICE="omarchy-prbuilds"
+readonly CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/prbuilds/details"
+
+BUILD_URL=""
+SCAN_LINES=400
+while (($#)); do
+  case "$1" in
+    --build-url) BUILD_URL="${2:-}"; shift 2 ;;
+    --scan-lines) SCAN_LINES="${2:-400}"; shift 2 ;;
+    --tail) SCAN_LINES="${2:-400}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+WORKDIR=$(mktemp -d)
+trap 'rm -rf "$WORKDIR"' EXIT
+
+CACHE_KEY=""
+[[ -n $BUILD_URL ]] && CACHE_KEY=$(printf '%s' "$BUILD_URL" | sha256sum | cut -c1-32)
+
+emit() {
+  local state="$1" message="$2" log="${3:-}" stage="${4:-}" result="${5:-}"
+  local cached_flag="${6:-false}" cached_at="${7:-}"
+  jq -nc --arg state "$state" --arg message "$message" \
+     --arg buildUrl "$BUILD_URL" --arg stage "$stage" --arg result "$result" \
+     --arg cachedAt "$cached_at" --argjson cached "$cached_flag" \
+     --rawfile log <(printf '%s' "$log") \
+     '{state: $state, message: $message, buildUrl: $buildUrl, stage: $stage,
+       result: $result, cached: $cached, cachedAt: $cachedAt, log: $log}'
+  exit 0
+}
+
+# Off-VPN, serve whatever we last managed to read. This is what makes the
+# cached-cause path survive a shell restart, which an in-memory cache cannot.
+emit_from_cache() {
+  local why="$1" f="$CACHE/$CACHE_KEY.json"
+  if [[ -n $CACHE_KEY && -s $f ]]; then
+    jq -c --arg state "unreachable" --arg message "$why" \
+      '{state: $state, message: $message, buildUrl: .buildUrl, stage: .stage,
+        result: .result, cached: true, cachedAt: .fetchedAt, log: .log}' <"$f" 2>/dev/null && exit 0
+  fi
+  emit "unreachable" "$why"
+}
+
+for tool in curl jq secret-tool; do
+  command -v "$tool" >/dev/null 2>&1 || emit "error" "$tool was not found."
+done
+[[ -n $BUILD_URL ]] || emit "error" "No build URL was given."
+
+# Only ever talk to the host the credential names.
+CREDENTIAL=$(secret-tool lookup service "$SERVICE" 2>/dev/null) ||
+  emit "unconfigured" "No credential stored. Run: prbuilds-auth setup"
+
+J_USER=$(jq -r '.jenkinsUser  // ""' <<<"$CREDENTIAL")
+J_TOKEN=$(jq -r '.jenkinsToken // ""' <<<"$CREDENTIAL")
+
+curl_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+CURL_CONFIG=""
+if [[ -n $J_USER && -n $J_TOKEN ]]; then
+  CURL_CONFIG="user = \"$(curl_escape "$J_USER"):$(curl_escape "$J_TOKEN")\""
+fi
+
+BUILD_URL="${BUILD_URL%/}"
+BUILD_URL="${BUILD_URL%/display/redirect}"
+BASE="${BUILD_URL%/}/"
+
+# Short --max-time throughout: off-VPN this must fail in seconds, not minutes.
+jget() {
+  local url="$1" out="$2" status rc=0
+  # The --config process substitution MUST be inline in this curl invocation.
+  # Building it into an array first yields a /dev/fd/NN path whose writer has
+  # already exited by the time curl runs, so curl reads an empty config, sends
+  # no credentials, and the request fails in a way that looks like the host is
+  # unreachable. An empty CURL_CONFIG is a harmless empty config file.
+  status=$(curl --silent --show-error --max-time 8 --connect-timeout 4 --globoff \
+    --proto '=https' --proto-redir '=https' --max-filesize 8000000 \
+    --config <(printf '%s\n' "$CURL_CONFIG") \
+    --header 'Accept: application/json' \
+    --output "$out" --write-out '%{http_code}' --url "$url" 2>/dev/null) || rc=$?
+  [[ -z $status ]] && status="000"
+  printf '%s' "$status"
+}
+
+# --- build metadata ---------------------------------------------------------
+
+META="$WORKDIR/meta.json"
+STATUS=$(jget "${BASE}api/json?tree=result,number,building,duration,displayName" "$META")
+case "$STATUS" in
+  200) : ;;
+  000) emit_from_cache "Jenkins is unreachable. It is reachable on the VPN only." ;;
+  401|403) emit "unauthorized" "Jenkins rejected the stored token. Run: prbuilds-auth jenkins" ;;
+  404) emit "not-found" "That build no longer exists on Jenkins." ;;
+  *) emit_from_cache "Jenkins returned HTTP $STATUS." ;;
+esac
+
+RESULT=$(jq -r '.result // ""' <"$META" 2>/dev/null)
+
+# --- the log ----------------------------------------------------------------
+# Prefer the failed STAGE's log over the whole console: on a multi-arch mono
+# build the console is megabytes and the failed stage is kilobytes, and over a
+# VPN that difference is the whole user experience.
+
+STAGE_NAME=""
+LOG=""
+
+WF="$WORKDIR/wf.json"
+if [[ "$(jget "${BASE}wfapi/describe" "$WF")" == "200" ]] && jq -e '.stages' >/dev/null 2>&1 <"$WF"; then
+  NODE_ID=$(jq -r '[.stages[]? | select(.status == "FAILED" or .status == "UNSTABLE")] | first | .id // ""' <"$WF")
+  STAGE_NAME=$(jq -r '[.stages[]? | select(.status == "FAILED" or .status == "UNSTABLE")] | first | .name // ""' <"$WF")
+  if [[ -n $NODE_ID ]]; then
+    NL="$WORKDIR/node.json"
+    if [[ "$(jget "${BASE}wfapi/node/$NODE_ID/log" "$NL")" == "200" ]]; then
+      LOG=$(jq -r '.text // ""' <"$NL" 2>/dev/null)
+    fi
+  fi
+fi
+
+if [[ -z $LOG ]]; then
+  # No Stage View plugin, or no failed stage identified: fall back to the
+  # console, capped, and keep only the trailing window.
+  CT="$WORKDIR/console.txt"
+  if [[ "$(jget "${BASE}consoleText" "$CT")" == "200" ]]; then
+    LOG=$(tail -n "$SCAN_LINES" "$CT")
+  else
+    emit_from_cache "Could not read the build log from Jenkins."
+  fi
+else
+  LOG=$(printf '%s' "$LOG" | tail -n "$SCAN_LINES")
+fi
+
+# Cache the good answer so an off-VPN reopen still says something useful.
+if [[ -n $CACHE_KEY ]]; then
+  mkdir -p "$CACHE" 2>/dev/null || true
+  jq -nc --arg buildUrl "$BUILD_URL" --arg stage "$STAGE_NAME" --arg result "$RESULT" \
+     --arg fetchedAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --rawfile log <(printf '%s' "$LOG") \
+     '{buildUrl: $buildUrl, stage: $stage, result: $result, fetchedAt: $fetchedAt, log: $log}' \
+     > "$CACHE/$CACHE_KEY.json" 2>/dev/null || true
+fi
+
+emit "ok" "" "$LOG" "$STAGE_NAME" "$RESULT"
