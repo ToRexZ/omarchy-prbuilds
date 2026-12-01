@@ -42,6 +42,7 @@ Panel {
   }
   readonly property var prs: service ? service.prsRaw : []
   readonly property int prCount: prs ? prs.length : 0
+  readonly property bool refreshing: !!service && service.loading
 
   readonly property var rows: Model.buildRows(prs, groupBy)
 
@@ -51,10 +52,16 @@ Panel {
   // Relative timestamps would freeze whenever nothing is building, because the
   // service clock stops with the last running build. A slow tick while the
   // panel is open keeps "12m ago" honest without waking anything when closed.
+  //
+  // triggeredOnStart matters: the panel stays loaded while closed, so without
+  // an immediate tick on open, panelNow still holds the moment it last closed,
+  // and for the first 30s everything newer than that - the header included -
+  // clamps to "just now".
   property int freshnessTick: 0
   Timer {
     interval: 30000
     repeat: true
+    triggeredOnStart: true
     running: root.opened
     onTriggered: root.freshnessTick++
   }
@@ -172,24 +179,37 @@ Panel {
               font.pixelSize: Style.font.subtitle
             }
 
-            Text {
+            Row {
               id: meta
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
-              color: root.dim
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              text: {
-                if (!root.service) return ""
-                var s = root.service
-                // "Stale" is the visible half of the never-discard rule: the
-                // data is real, it is just not current, and saying so is more
-                // useful than either hiding it or crying wolf in urgent red.
-                if (s.fetchState !== "ok" && s.prCount > 0)
-                  return qsTr("stale · ") + Model.relativeTime(s.generatedAt, root.panelNow)
-                if (s.fetchState === "paused") return qsTr("paused while idle")
-                if (s.generatedAt) return Model.relativeTime(s.generatedAt, root.panelNow)
-                return ""
+              spacing: Style.space(6)
+
+              Spinner {
+                anchors.verticalCenter: parent.verticalCenter
+                visible: root.refreshing
+                color: root.dim
+                font.pixelSize: Style.font.caption
+              }
+  
+              Text {
+                anchors.verticalCenter: parent.verticalCenter
+                color: root.dim
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                text: {
+                  if (!root.service) return ""
+                  var s = root.service
+                  if (root.refreshing) return qsTr("refreshing…")
+                  // "Stale" is the visible half of the never-discard rule: the
+                  // data is real, it is just not current, and saying so is more
+                  // useful than either hiding it or crying wolf in urgent red.
+                  if (s.fetchState !== "ok" && s.prCount > 0)
+                    return qsTr("stale · ") + Model.relativeTime(s.generatedAt, root.panelNow)
+                  if (s.fetchState === "paused") return qsTr("paused while idle")
+                  if (s.generatedAt) return Model.relativeTime(s.generatedAt, root.panelNow)
+                  return ""
+                }
               }
             }
           }
@@ -311,19 +331,39 @@ Panel {
 
           // --- footer ---------------------------------------------------------
           // Makes the polling state machine observable without reading a log.
-          Text {
+          Row {
             x: Style.space(8)
             width: parent.width - Style.space(16)
-            color: root.dim
-            font.family: Style.font.family
-            font.pixelSize: Style.font.caption
-            text: {
-              if (!root.service) return ""
-              var s = root.service
-              var bits = [s.pollPhase]
-              if (s.lastRequestCount > 0) bits.push(s.lastRequestCount + qsTr(" requests"))
-              if (s.failureStreak > 0) bits.push(s.failureStreak + qsTr(" failures"))
-              return bits.join("  ·  ") + qsTr("   ·   r to refresh")
+            visible: !!root.service
+
+            Text {
+              color: root.dim
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              text: {
+                if (!root.service) return ""
+                var s = root.service
+                var bits = [s.pollPhase]
+                if (s.lastRequestCount > 0) bits.push(s.lastRequestCount + qsTr(" requests"))
+                if (s.failureStreak > 0) bits.push(s.failureStreak + qsTr(" failures"))
+                return bits.join("  ·  ") + "   ·   "
+              }
+            }
+
+            // The hint itself answers the key press: a fetch takes several
+            // seconds and usually changes nothing else on screen (304s all
+            // round), so without this `r` reads as dead.
+            Spinner {
+              visible: root.refreshing
+              color: root.dim
+              font.pixelSize: Style.font.caption
+            }
+
+            Text {
+              color: root.dim
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              text: root.refreshing ? "  " + qsTr("refreshing…") : qsTr("r to refresh")
             }
           }
         }
