@@ -100,6 +100,11 @@ field as raw JSON regardless of declared type.
   Prefix, not substring, because a number is typed left to right. Matches are listed
   flat under their group (a parent may be filtered out). Enter expands the first match,
   Esc clears, a second Esc closes the panel.
+- **Vim keys.** `j`/`k` (or the arrows) move a cursor through the rows, scrolling it into
+  view; `g`/`G` jump to the first/last; Enter or Space expands the row under it. While
+  searching, `j`/`k` are letters of the query, so the cursor moves on the arrows or
+  Ctrl+j/k, starting on the first match. The cursor holds a PR id, so a poll that
+  reorders the list leaves it on the same pull request.
 - **Polling** is adaptive: fast while building, slow when settled, paused when the
   session is idle. Conditional requests mean an unchanged poll costs a 304.
 - **A failed refresh never discards good data.** You get stale-but-true with an

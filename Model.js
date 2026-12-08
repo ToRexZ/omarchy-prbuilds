@@ -412,10 +412,31 @@ function filterRows(rows, query) {
   return out;
 }
 
+// --- keyboard cursor ---------------------------------------------------------
+// The cursor follows a PR id, not a row index: a poll can reorder or regroup
+// the list while the panel is open, and the cursor should stay on the same PR.
+function prIds(rows) {
+  var ids = [];
+  for (var i = 0; i < (rows || []).length; i++)
+    if (rows[i].type === "pr") ids.push(rows[i].pr.id);
+  return ids;
+}
+
+// One step, clamped at both ends like vim. No cursor yet, or one whose PR has
+// gone, starts at the top, which is where the panel opens scrolled to.
+function stepCursor(ids, currentId, delta) {
+  if (!ids || !ids.length) return -1;
+  var at = ids.indexOf(currentId);
+  if (at < 0) return ids[0];
+  return ids[Math.max(0, Math.min(ids.length - 1, at + delta))];
+}
+
 var API = {
   jiraKey: jiraKey,
   matchesQuery: matchesQuery,
   filterRows: filterRows,
+  prIds: prIds,
+  stepCursor: stepCursor,
   byId: byId,
   GLYPH: GLYPH,
   countByState: countByState,

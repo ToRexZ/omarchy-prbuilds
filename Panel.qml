@@ -55,8 +55,67 @@ Panel {
     return n
   }
 
+  // Keyboard cursor: j/k (arrows too) move it, Enter/Space expand the row under
+  // it, g/G jump to the ends. It holds a PR id so a poll that reorders the list
+  // leaves it on the same PR. When its PR is not on screen it falls back to the
+  // first match while searching (so Enter opens that), and to nothing otherwise.
+  property int cursorId: -1
+  readonly property var rowIds: Model.prIds(rows)
+  readonly property int cursorShown: rowIds.indexOf(cursorId) >= 0 ? cursorId
+    : (query.trim() !== "" && rowIds.length ? rowIds[0] : -1)
+
   // Resets of query reach the search line; its edits come back through onTextChanged.
-  onQueryChanged: if (filterInput.text !== query) filterInput.text = query
+  // A new query puts the cursor back on its first match.
+  onQueryChanged: {
+    if (filterInput.text !== query) filterInput.text = query
+    cursorId = -1
+  }
+
+  function moveCursor(delta) {
+    cursorId = Model.stepCursor(rowIds, cursorShown, delta)
+    revealCursor()
+  }
+
+  function jumpCursor(toEnd) {
+    if (!rowIds.length) return
+    cursorId = toEnd ? rowIds[rowIds.length - 1] : rowIds[0]
+    revealCursor()
+  }
+
+  function activateCursor() {
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].type !== "pr" || rows[i].pr.id !== cursorShown) continue
+      cursorId = cursorShown
+      toggleRow(rows[i].pr)
+      revealCursor()
+      return
+    }
+  }
+
+  // Scrolls just enough to show the cursor row, plus its group heading when it
+  // is the first row of a group. Deferred a tick: an expansion that was just
+  // toggled has not been laid out yet, so its height would still be the old one.
+  function revealCursor() {
+    Qt.callLater(function () {
+      for (var i = 0; i < root.rows.length; i++) {
+        if (root.rows[i].type !== "pr" || root.rows[i].pr.id !== root.cursorShown) continue
+        var item = rowRepeater.itemAt(i)
+        if (!item) return
+        var top = item.y
+        var bottom = item.y + item.height
+        // The first row brings the header and search line back into view too.
+        if (root.cursorShown === root.rowIds[0]) top = 0
+        else if (i > 0 && root.rows[i - 1].type === "group" && rowRepeater.itemAt(i - 1))
+          top = rowRepeater.itemAt(i - 1).y
+        var view = panelFlick.height
+        var maxY = Math.max(0, panelFlick.contentHeight - view)
+        if (top < panelFlick.contentY) panelFlick.contentY = Math.max(0, top)
+        else if (bottom > panelFlick.contentY + view)
+          panelFlick.contentY = Math.min(maxY, Math.min(top, bottom - view))
+        return
+      }
+    })
+  }
 
   function startSearch(seed) {
     query = seed
@@ -68,14 +127,6 @@ Panel {
     searching = false
     query = ""
     Qt.callLater(function () { keyCatcher.forceActiveFocus() })
-  }
-
-  function openFirstMatch() {
-    for (var i = 0; i < rows.length; i++) {
-      if (rows[i].type !== "pr") continue
-      if (expandedId !== rows[i].pr.id) toggleRow(rows[i].pr)
-      return
-    }
   }
 
   property int expandedId: -1
@@ -138,6 +189,7 @@ Panel {
     // A search is a question about this visit; reopening starts unfiltered.
     searching = false
     query = ""
+    cursorId = -1
     if (panelFlick) panelFlick.contentY = 0
     // Not an unconditional refresh: reopening the panel repeatedly would
     // otherwise hammer Bitbucket for data that is seconds old.
@@ -167,9 +219,14 @@ Panel {
 
       onCloseRequested: root.close()
       onTabRequested: function (d) { root.switchPanel(d) }
+      // j/k and the arrows arrive here; h/l (dx) have no meaning in a list.
+      onMoveRequested: function (dx, dy) { if (dy !== 0) root.moveCursor(dy) }
+      onActivateRequested: root.activateCursor()
       onTextKey: function (t) {
         var s = String(t)
         if (s.toLowerCase() === "r" && root.service) root.service.refresh(true)
+        else if (s === "g") root.jumpCursor(false)
+        else if (s === "G") root.jumpCursor(true)
         else if (s === "/") root.startSearch("")
         else if (s === "#" || /^[0-9]$/.test(s)) root.startSearch(s)
       }
@@ -279,7 +336,7 @@ Panel {
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
               textFormat: Text.PlainText
-              text: root.query.trim() === "" ? qsTr("Enter opens · Esc clears")
+              text: root.query.trim() === "" ? qsTr("↑↓ move · Enter opens · Esc clears")
                   : (root.matchCount === 1 ? qsTr("1 match") : qsTr("%1 matches").arg(root.matchCount))
               color: root.dim
               font.family: Style.font.family
@@ -321,7 +378,14 @@ Panel {
                 if (event.key === Qt.Key_Escape) {
                   root.endSearch(); event.accepted = true
                 } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                  root.openFirstMatch(); event.accepted = true
+                  root.activateCursor(); event.accepted = true
+                } else if (event.key === Qt.Key_Down || event.key === Qt.Key_Up
+                           || ((event.modifiers & Qt.ControlModifier)
+                               && (event.key === Qt.Key_J || event.key === Qt.Key_K))) {
+                  // Plain j/k are letters of the query here, so the list moves
+                  // on the arrows and on Ctrl+j/k instead.
+                  root.moveCursor(event.key === Qt.Key_Down || event.key === Qt.Key_J ? 1 : -1)
+                  event.accepted = true
                 } else if (event.key === Qt.Key_Backspace && root.query === "") {
                   root.endSearch(); event.accepted = true
                 } else if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab
@@ -380,6 +444,7 @@ Panel {
           // the ordering, nesting and counts are decided in Model.buildRows
           // (which is unit-tested) rather than in a QML layout.
           Repeater {
+            id: rowRepeater
             model: root.rows
 
             delegate: Item {
@@ -431,6 +496,7 @@ Panel {
                 jiraSite: root.jiraSite
                 panelNow: root.panelNow
                 expanded: modelData.type === "pr" && root.expandedId === modelData.pr.id
+                cursor: modelData.type === "pr" && root.cursorShown === modelData.pr.id
                 detail: (modelData.type === "pr"
                          && root.detailById[modelData.pr.id] !== undefined)
                       ? root.detailById[modelData.pr.id] : null
@@ -440,7 +506,11 @@ Panel {
                 progress: (modelData.type === "pr" && root.service
                            && root.service.progressForPr === modelData.pr.id)
                         ? root.service.progressData : null
-                onToggleRequested: if (modelData.type === "pr") root.toggleRow(modelData.pr)
+                // A click moves the cursor too, so j/k carry on from there.
+                onToggleRequested: if (modelData.type === "pr") {
+                  root.cursorId = modelData.pr.id
+                  root.toggleRow(modelData.pr)
+                }
               }
             }
           }
@@ -495,7 +565,7 @@ Panel {
               font.pixelSize: Style.font.caption
               text: root.refreshing ? "  " + qsTr("refreshing…")
                   : (root.searching ? qsTr("Esc to stop searching")
-                                    : qsTr("r to refresh  ·  / or a number to search"))
+                                    : qsTr("j/k move  ·  enter opens  ·  r refresh  ·  / or a number to search"))
             }
           }
         }
