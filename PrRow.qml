@@ -650,7 +650,7 @@ Item {
       textFormat: Text.PlainText
       text: {
         var bits = [qsTr("h/l pick · Enter press")]
-        if (row.actions.indexOf("bitbucket") >= 0) bits.push(qsTr("p Bitbucket"))
+        if (row.actions.indexOf("bitbucket") >= 0) bits.push(qsTr("g Bitbucket"))
         if (row.actions.indexOf("jenkins") >= 0) bits.push(qsTr("b Jenkins"))
         if (row.actions.indexOf("jira") >= 0) bits.push(qsTr("t Jira"))
         return bits.join("   ")

@@ -98,19 +98,21 @@ field as raw JSON regardless of declared type.
   already holding that character. `1452` or `45` matches a PR number *or* a ticket
   number that starts with it, `#1452` / `PR-1452` only PR numbers, `csw-45` ticket keys.
   Prefix, not substring, because a number is typed left to right. Matches are listed
-  flat under their group (a parent may be filtered out). Enter expands the first match,
-  Esc clears, a second Esc closes the panel.
+  flat under their group (a parent may be filtered out). Enter leaves the search on the
+  highlighted match with its row unfolded, ready for `g`/`b`/`t`; Esc leaves it with the
+  cursor where it was; Esc again closes the panel.
 - **Vim keys.** `j`/`k` (or the arrows) move a cursor through the rows, scrolling it into
-  view; `g`/`G` jump to the first/last; Enter or Space expands the row under it. While
+  view; Enter or Space expands the row under it. While
   searching, `j`/`k` are letters of the query, so the cursor moves on the arrows or
   Ctrl+j/k, starting on the first match. The cursor holds a PR id, so a poll that
   reorders the list leaves it on the same pull request.
-- **Open things from the keyboard.** On the highlighted row, `p` opens the pull request in
-  Bitbucket, `b` the Jenkins build, `t` the Jira ticket (Jenkins and Jira both start with
-  J, and `j` moves). `l` unfolds the row and then steps through its buttons, `h` steps
-  back and then folds it; Enter presses the picked button, so Rebuild still takes two
-  presses. Opening a page closes the panel, as a launcher does. Search, Esc, then a
-  letter opens the PR the search found.
+- **Open things from the keyboard.** On the highlighted row, `g` opens the pull request in
+  Bitbucket and `t` the Jira ticket — the letters this desktop opens those apps with
+  (SUPER+SHIFT+G / SUPER+SHIFT+T), without the modifiers. Jenkins has no desktop binding
+  and takes `b` (build). `l` unfolds the row and then steps through its buttons, `h`
+  steps back and then folds it; Enter presses the picked button, so Rebuild still takes
+  two presses. Opening a page closes the panel, as a launcher does. Search, Enter, then
+  a letter opens the PR the search found.
 - **Polling** is adaptive: fast while building, slow when settled, paused when the
   session is idle. Conditional requests mean an unchanged poll costs a 304.
 - **A failed refresh never discards good data.** You get stale-but-true with an

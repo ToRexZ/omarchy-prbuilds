@@ -56,7 +56,7 @@ Panel {
   }
 
   // Keyboard cursor: j/k (arrows too) move it, Enter/Space expand the row under
-  // it, g/G jump to the ends. It holds a PR id so a poll that reorders the list
+  // it. (No g/G jumps: g opens Bitbucket.) It holds a PR id so a poll that reorders the list
   // leaves it on the same PR. When its PR is not on screen it falls back to the
   // first match while searching (so Enter opens that), and to nothing otherwise.
   property int cursorId: -1
@@ -83,12 +83,6 @@ Panel {
     revealCursor()
   }
 
-  function jumpCursor(toEnd) {
-    if (!rowIds.length) return
-    cursorId = toEnd ? rowIds[rowIds.length - 1] : rowIds[0]
-    actionIndex = -1
-    revealCursor()
-  }
 
   function activateCursor() {
     for (var i = 0; i < rows.length; i++) {
@@ -174,8 +168,17 @@ Panel {
     Qt.callLater(function () { filterInput.forceActiveFocus() })
   }
 
+  // Enter in the search line: leave the search on the highlighted match, with
+  // its row unfolded, so g/b/t act on it straight away. Staying in the search
+  // instead would turn the next letter into part of the query.
+  function acceptSearch() {
+    var id = cursorShown
+    endSearch()
+    if (id !== -1 && expandedId !== id) activateCursor()
+  }
+
   // Leaving the search keeps the cursor on the PR it found, so typing a number,
-  // Esc, then p/b/t opens that PR's page.
+  // Esc, then g/b/t opens that PR's page.
   function endSearch() {
     var keep = cursorShown
     searching = false
@@ -288,8 +291,6 @@ Panel {
         var action = Model.actionForKey(s)
         if (action !== "") root.pressAction(action)
         else if (s.toLowerCase() === "r" && root.service) root.service.refresh(true)
-        else if (s === "g") root.jumpCursor(false)
-        else if (s === "G") root.jumpCursor(true)
         else if (s === "/") root.startSearch("")
         else if (s === "#" || /^[0-9]$/.test(s)) root.startSearch(s)
       }
@@ -399,8 +400,9 @@ Panel {
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
               textFormat: Text.PlainText
-              text: root.query.trim() === "" ? qsTr("↑↓ move · Enter opens · Esc clears")
-                  : (root.matchCount === 1 ? qsTr("1 match") : qsTr("%1 matches").arg(root.matchCount))
+              text: root.query.trim() === "" ? qsTr("↑↓ move · Enter picks · Esc leaves")
+                  : (root.matchCount === 1 ? qsTr("1 match · Enter picks")
+                                           : qsTr("%1 matches · Enter picks").arg(root.matchCount))
               color: root.dim
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
@@ -441,7 +443,7 @@ Panel {
                 if (event.key === Qt.Key_Escape) {
                   root.endSearch(); event.accepted = true
                 } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                  root.activateCursor(); event.accepted = true
+                  root.acceptSearch(); event.accepted = true
                 } else if (event.key === Qt.Key_Down || event.key === Qt.Key_Up
                            || ((event.modifiers & Qt.ControlModifier)
                                && (event.key === Qt.Key_J || event.key === Qt.Key_K))) {
@@ -632,8 +634,8 @@ Panel {
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
               text: root.refreshing ? "  " + qsTr("refreshing…")
-                  : (root.searching ? qsTr("Esc to stop searching")
-                                    : qsTr("j/k move  ·  h/l buttons  ·  p b t open  ·  r refresh  ·  / or a number to search"))
+                  : (root.searching ? qsTr("Enter picks the match  ·  Esc leaves search")
+                                    : qsTr("j/k move  ·  h/l buttons  ·  g b t open  ·  r refresh  ·  / or a number to search"))
             }
           }
         }

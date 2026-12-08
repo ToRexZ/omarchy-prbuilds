@@ -34,12 +34,16 @@ test("rowActions offers rebuild only for a failed or stopped build, and only whe
   assert.equal(M.rowActions(full, { rebuildAllowed: false }).indexOf("rebuild"), -1);
 });
 
-test("actionForKey maps the panel's letters to the jump-outs, and nothing else", () => {
-  assert.equal(M.actionForKey("p"), "bitbucket");
-  assert.equal(M.actionForKey("b"), "jenkins");
+test("actionForKey uses the letters of the desktop's own app bindings", () => {
+  // SUPER+SHIFT+G opens Bitbucket and SUPER+SHIFT+T opens Jira on this desktop
+  // (hypr bindings.d/capra.lua); the panel takes the same letter, bare.
+  assert.equal(M.actionForKey("g"), "bitbucket");
   assert.equal(M.actionForKey("t"), "jira");
-  // Navigation and refresh keys must never open anything.
-  for (const k of ["j", "k", "h", "l", "g", "G", "r", "x", "P", ""]) assert.equal(M.actionForKey(k), "");
+  // Jenkins has no desktop binding, so it keeps b(uild).
+  assert.equal(M.actionForKey("b"), "jenkins");
+  // Navigation and refresh keys must never open anything, and neither may the
+  // old Bitbucket letter or a shifted one.
+  for (const k of ["j", "k", "h", "l", "r", "x", "p", "G", "T", "B", ""]) assert.equal(M.actionForKey(k), "");
 });
 
 test("stepAction moves through the buttons, with -1 meaning none picked", () => {

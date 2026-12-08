@@ -450,10 +450,12 @@ function rowActions(pr, opts) {
   return out;
 }
 
-// One letter per jump-out, on the highlighted row. j/k/h/l/g/r/x are taken by
-// navigation and refresh, and both services start with J, hence b(uild) for
-// Jenkins and t(icket) for Jira. Rebuild has no letter on purpose: it writes.
-var ACTION_KEYS = { p: "bitbucket", b: "jenkins", t: "jira" };
+// One letter per jump-out, on the highlighted row: the same letter the desktop
+// opens that app with, minus the modifiers (SUPER+SHIFT+G is Bitbucket and
+// SUPER+SHIFT+T is Jira in hypr's bindings.d/capra.lua), so there is nothing
+// new to learn. Jenkins has no desktop binding and keeps b(uild); j is taken
+// by navigation. Rebuild has no letter on purpose: it writes.
+var ACTION_KEYS = { g: "bitbucket", b: "jenkins", t: "jira" };
 
 function actionForKey(letter) {
   return Object.prototype.hasOwnProperty.call(ACTION_KEYS, letter) ? ACTION_KEYS[letter] : "";
