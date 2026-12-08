@@ -41,7 +41,9 @@ BorderSurface {
   topPadding: verticalPadding
   bottomPadding: verticalPadding
 
-  readonly property bool hot: mouseArea.containsMouse
+  // Same contract as qs.Ui.Button: the keyboard cursor draws the hover state.
+  property bool hasCursor: false
+  readonly property bool hot: mouseArea.containsMouse || hasCursor
   readonly property var _hoverBorderSpec: Border.controlSpec("hover-cursor", root.foreground, root.accent)
   readonly property var _normalBorderSpec: Border.controlSpec("normal", root.foreground, root.accent)
 

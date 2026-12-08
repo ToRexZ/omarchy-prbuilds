@@ -431,12 +431,50 @@ function stepCursor(ids, currentId, delta) {
   return ids[Math.max(0, Math.min(ids.length - 1, at + delta))];
 }
 
+// --- row actions ---------------------------------------------------------------
+// The buttons an expanded row offers, in the order it draws them. The buttons'
+// visibility and the keyboard both read this, so a key can never reach for a
+// button that is not on screen. opts: { jiraSite, rebuildAllowed, vpnOffered }.
+function rowActions(pr, opts) {
+  if (!pr) return [];
+  opts = opts || {};
+  var hasBuild = String(pr.buildUrl || "") !== "";
+  var state = String(pr.buildState || "");
+  var out = [];
+  if (String(pr.url || "") !== "") out.push("bitbucket");
+  if (hasBuild) out.push("jenkins");
+  if (jiraKey(pr.branch) !== "" && String(opts.jiraSite || "") !== "") out.push("jira");
+  // Only a red or aborted build is worth rerunning; see the Rebuild button.
+  if (hasBuild && opts.rebuildAllowed && (state === "FAILED" || state === "STOPPED")) out.push("rebuild");
+  if (opts.vpnOffered) out.push("vpn");
+  return out;
+}
+
+// One letter per jump-out, on the highlighted row. j/k/h/l/g/r/x are taken by
+// navigation and refresh, and both services start with J, hence b(uild) for
+// Jenkins and t(icket) for Jira. Rebuild has no letter on purpose: it writes.
+var ACTION_KEYS = { p: "bitbucket", b: "jenkins", t: "jira" };
+
+function actionForKey(letter) {
+  return Object.prototype.hasOwnProperty.call(ACTION_KEYS, letter) ? ACTION_KEYS[letter] : "";
+}
+
+// h/l through the buttons: -1 is "none picked", which is where h ends up
+// before it starts collapsing the row.
+function stepAction(count, index, delta) {
+  if (!count) return -1;
+  return Math.max(-1, Math.min(count - 1, index + delta));
+}
+
 var API = {
   jiraKey: jiraKey,
   matchesQuery: matchesQuery,
   filterRows: filterRows,
   prIds: prIds,
   stepCursor: stepCursor,
+  rowActions: rowActions,
+  actionForKey: actionForKey,
+  stepAction: stepAction,
   byId: byId,
   GLYPH: GLYPH,
   countByState: countByState,

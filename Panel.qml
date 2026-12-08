@@ -64,21 +64,29 @@ Panel {
   readonly property int cursorShown: rowIds.indexOf(cursorId) >= 0 ? cursorId
     : (query.trim() !== "" && rowIds.length ? rowIds[0] : -1)
 
+  // Which of the cursor row's buttons h/l are on, as an index into its
+  // `actions`; -1 for none. Anything that moves the cursor or folds the row
+  // drops it, so Enter never presses a button on a row you have left.
+  property int actionIndex: -1
+
   // Resets of query reach the search line; its edits come back through onTextChanged.
   // A new query puts the cursor back on its first match.
   onQueryChanged: {
     if (filterInput.text !== query) filterInput.text = query
     cursorId = -1
+    actionIndex = -1
   }
 
   function moveCursor(delta) {
     cursorId = Model.stepCursor(rowIds, cursorShown, delta)
+    actionIndex = -1
     revealCursor()
   }
 
   function jumpCursor(toEnd) {
     if (!rowIds.length) return
     cursorId = toEnd ? rowIds[rowIds.length - 1] : rowIds[0]
+    actionIndex = -1
     revealCursor()
   }
 
@@ -86,10 +94,53 @@ Panel {
     for (var i = 0; i < rows.length; i++) {
       if (rows[i].type !== "pr" || rows[i].pr.id !== cursorShown) continue
       cursorId = cursorShown
+      actionIndex = -1
       toggleRow(rows[i].pr)
       revealCursor()
       return
     }
+  }
+
+  // The PrRow under the cursor, or null.
+  function cursorRow() {
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].type !== "pr" || rows[i].pr.id !== cursorShown) continue
+      var item = rowRepeater.itemAt(i)
+      return item ? item.row : null
+    }
+    return null
+  }
+
+  // l: unfold the row, then step through its buttons. h: back through the
+  // buttons, then fold the row. Like opening and closing a node in a tree.
+  function moveAction(dx) {
+    var row = cursorRow()
+    if (!row) return
+    var unfolded = expandedId === cursorShown
+    if (dx > 0) {
+      if (!unfolded) { activateCursor(); return }
+      actionIndex = Model.stepAction(row.actions.length, actionIndex, 1)
+    } else if (actionIndex >= 0) {
+      actionIndex = Model.stepAction(row.actions.length, actionIndex, -1)
+    } else if (unfolded) {
+      activateCursor()
+    }
+  }
+
+  // Enter/Space: the picked button if there is one, else fold/unfold the row.
+  function pressCursor() {
+    var row = cursorRow()
+    if (row && actionIndex >= 0 && actionIndex < row.actions.length)
+      pressAction(row.actions[actionIndex])
+    else
+      activateCursor()
+  }
+
+  // A link handed to the browser closes the panel, the way a launcher does:
+  // the page is what you wanted to look at next.
+  function pressAction(name) {
+    var row = cursorRow()
+    if (row && row.runAction(name)) close()
   }
 
   // Scrolls just enough to show the cursor row, plus its group heading when it
@@ -123,9 +174,14 @@ Panel {
     Qt.callLater(function () { filterInput.forceActiveFocus() })
   }
 
+  // Leaving the search keeps the cursor on the PR it found, so typing a number,
+  // Esc, then p/b/t opens that PR's page.
   function endSearch() {
+    var keep = cursorShown
     searching = false
     query = ""
+    cursorId = keep
+    revealCursor()
     Qt.callLater(function () { keyCatcher.forceActiveFocus() })
   }
 
@@ -190,6 +246,7 @@ Panel {
     searching = false
     query = ""
     cursorId = -1
+    actionIndex = -1
     if (panelFlick) panelFlick.contentY = 0
     // Not an unconditional refresh: reopening the panel repeatedly would
     // otherwise hammer Bitbucket for data that is seconds old.
@@ -219,12 +276,18 @@ Panel {
 
       onCloseRequested: root.close()
       onTabRequested: function (d) { root.switchPanel(d) }
-      // j/k and the arrows arrive here; h/l (dx) have no meaning in a list.
-      onMoveRequested: function (dx, dy) { if (dy !== 0) root.moveCursor(dy) }
-      onActivateRequested: root.activateCursor()
+      // j/k and the arrows move between rows (dy); h/l and left/right move
+      // through the cursor row's buttons (dx).
+      onMoveRequested: function (dx, dy) {
+        if (dy !== 0) root.moveCursor(dy)
+        else if (dx !== 0) root.moveAction(dx)
+      }
+      onActivateRequested: root.pressCursor()
       onTextKey: function (t) {
         var s = String(t)
-        if (s.toLowerCase() === "r" && root.service) root.service.refresh(true)
+        var action = Model.actionForKey(s)
+        if (action !== "") root.pressAction(action)
+        else if (s.toLowerCase() === "r" && root.service) root.service.refresh(true)
         else if (s === "g") root.jumpCursor(false)
         else if (s === "G") root.jumpCursor(true)
         else if (s === "/") root.startSearch("")
@@ -449,6 +512,8 @@ Panel {
 
             delegate: Item {
               required property var modelData
+              // Lets the panel press the cursor row's buttons from the keyboard.
+              property alias row: prrow
               width: column.width
               implicitHeight: modelData.type === "group"
                             ? heading.implicitHeight : prrow.implicitHeight
@@ -507,8 +572,11 @@ Panel {
                            && root.service.progressForPr === modelData.pr.id)
                         ? root.service.progressData : null
                 // A click moves the cursor too, so j/k carry on from there.
+                actionCursor: modelData.type === "pr" && root.cursorShown === modelData.pr.id
+                            ? root.actionIndex : -1
                 onToggleRequested: if (modelData.type === "pr") {
                   root.cursorId = modelData.pr.id
+                  root.actionIndex = -1
                   root.toggleRow(modelData.pr)
                 }
               }
@@ -565,7 +633,7 @@ Panel {
               font.pixelSize: Style.font.caption
               text: root.refreshing ? "  " + qsTr("refreshing…")
                   : (root.searching ? qsTr("Esc to stop searching")
-                                    : qsTr("j/k move  ·  enter opens  ·  r refresh  ·  / or a number to search"))
+                                    : qsTr("j/k move  ·  h/l buttons  ·  p b t open  ·  r refresh  ·  / or a number to search"))
             }
           }
         }

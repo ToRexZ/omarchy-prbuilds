@@ -105,6 +105,12 @@ field as raw JSON regardless of declared type.
   searching, `j`/`k` are letters of the query, so the cursor moves on the arrows or
   Ctrl+j/k, starting on the first match. The cursor holds a PR id, so a poll that
   reorders the list leaves it on the same pull request.
+- **Open things from the keyboard.** On the highlighted row, `p` opens the pull request in
+  Bitbucket, `b` the Jenkins build, `t` the Jira ticket (Jenkins and Jira both start with
+  J, and `j` moves). `l` unfolds the row and then steps through its buttons, `h` steps
+  back and then folds it; Enter presses the picked button, so Rebuild still takes two
+  presses. Opening a page closes the panel, as a launcher does. Search, Esc, then a
+  letter opens the PR the search found.
 - **Polling** is adaptive: fast while building, slow when settled, paused when the
   session is idle. Conditional requests mean an unchanged poll costs a 304.
 - **A failed refresh never discards good data.** You get stale-but-true with an

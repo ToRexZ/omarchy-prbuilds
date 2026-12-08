@@ -36,6 +36,48 @@ Item {
   readonly property bool rebuildAllowed:
     service && String(service.setting("allowRebuild", true)) !== "false"
 
+  // Only offered once Jenkins actually turned out to be unreachable, and only
+  // when a connection name is configured.
+  readonly property bool vpnOffered: !!detail && detail.state === "unreachable"
+    && !!service && String(service.setting("vpnConnection", "")) !== ""
+
+  // The buttons in drawing order; their visibility and the keyboard both read
+  // this. actionCursor is the panel's h/l position among them, -1 for none.
+  readonly property var actions: Model.rowActions(pr,
+    { jiraSite: jiraSite, rebuildAllowed: rebuildAllowed, vpnOffered: vpnOffered })
+  property int actionCursor: -1
+  readonly property string cursorAction:
+    actionCursor >= 0 && actionCursor < actions.length ? actions[actionCursor] : ""
+
+  // Presses a button by name, for the mouse and the keyboard alike. Returns
+  // true when it handed a link to the browser, so the panel can step aside.
+  function runAction(name) {
+    if (!pr || actions.indexOf(name) < 0) return false
+    switch (name) {
+      case "bitbucket":
+        Quickshell.execDetached(["xdg-open", String(pr.url)]); return true
+      case "jenkins":
+        Quickshell.execDetached(["xdg-open", String(pr.buildUrl)]); return true
+      case "jira":
+        Quickshell.execDetached(["xdg-open", Model.jiraUrl(jiraSite, jiraKey)]); return true
+      case "rebuild":
+        // The only action that writes anywhere: the first press arms it for
+        // four seconds, only the second queues a build.
+        if (!service || rebuildPhase === "queueing" || rebuildPhase === "queued") return false
+        if (!rebuildArmed) { rebuildArmed = true; armTimer.restart(); return false }
+        rebuildArmed = false
+        armTimer.stop()
+        service.requestRebuild(pr)
+        return false
+      case "vpn":
+        if (!service) return false
+        service.pendingDetailPr = pr.id
+        service.connectVpn()
+        return false
+    }
+    return false
+  }
+
   signal toggleRequested()
 
   readonly property color fg: Color.popups.text
@@ -547,25 +589,27 @@ Item {
         logo: "bitbucket"
         iconText: "\ue703"
         text: qsTr("Pull request")
-        visible: row.pr && String(row.pr.url || "") !== ""
-        onClicked: Quickshell.execDetached(["xdg-open", String(row.pr.url)])
+        visible: row.actions.indexOf("bitbucket") >= 0
+        hasCursor: row.cursorAction === "bitbucket"
+        onClicked: row.runAction("bitbucket")
       }
 
       LogoButton {
         logo: "jenkins"
         iconText: "\ue767"
         text: qsTr("Jenkins build")
-        visible: row.pr && String(row.pr.buildUrl || "") !== ""
-        onClicked: Quickshell.execDetached(["xdg-open", String(row.pr.buildUrl)])
+        visible: row.actions.indexOf("jenkins") >= 0
+        hasCursor: row.cursorAction === "jenkins"
+        onClicked: row.runAction("jenkins")
       }
 
       LogoButton {
         logo: "jira"
         iconText: "\udb81\udf71"
         text: row.jiraKey
-        visible: row.jiraKey !== "" && row.jiraSite !== ""
-        onClicked: Quickshell.execDetached(
-          ["xdg-open", Model.jiraUrl(row.jiraSite, row.jiraKey)])
+        visible: row.actions.indexOf("jira") >= 0
+        hasCursor: row.cursorAction === "jira"
+        onClicked: row.runAction("jira")
       }
 
       // The only control here that writes anywhere. Reads Rebuild, arms to
@@ -573,8 +617,8 @@ Item {
       Button {
         id: rebuildButton
         bordered: true
-        visible: row.detailWorthFetching && row.rebuildAllowed
-                 && row.pr && String(row.pr.buildUrl || "") !== ""
+        visible: row.actions.indexOf("rebuild") >= 0
+        hasCursor: row.cursorAction === "rebuild"
         enabled: row.rebuildPhase !== "queueing" && row.rebuildPhase !== "queued"
         iconText: "\uf021"
         text: row.rebuildPhase === "queueing" ? qsTr("Queueing…")
@@ -582,13 +626,7 @@ Item {
             : row.rebuildPhase === "error" ? qsTr("Retry rebuild")
             : row.rebuildArmed ? qsTr("Confirm?") : qsTr("Rebuild")
         accent: row.rebuildArmed && row.service ? row.service.runColor : Color.accent
-        onClicked: {
-          if (!row.service) return
-          if (!row.rebuildArmed) { row.rebuildArmed = true; armTimer.restart(); return }
-          row.rebuildArmed = false
-          armTimer.stop()
-          row.service.requestRebuild(row.pr)
-        }
+        onClicked: row.runAction("rebuild")
       }
 
       // Only offered once Jenkins actually turned out to be unreachable, and
@@ -599,14 +637,28 @@ Item {
         text: row.service && row.service.vpnBusy ? qsTr("Connecting…")
             : (row.service && row.service.vpnError !== "" ? row.service.vpnError
                                                           : qsTr("Connect VPN"))
-        visible: row.detail && row.detail.state === "unreachable"
-                 && row.service && String(row.service.setting("vpnConnection", "")) !== ""
-        onClicked: {
-          if (!row.service) return
-          row.service.pendingDetailPr = row.pr ? row.pr.id : -1
-          row.service.connectVpn()
-        }
+        visible: row.actions.indexOf("vpn") >= 0
+        hasCursor: row.cursorAction === "vpn"
+        onClicked: row.runAction("vpn")
       }
+    }
+
+    // Says what the keyboard can do here, only on the row the keyboard is on.
+    Text {
+      width: parent.width
+      visible: row.cursor && row.actions.length > 0
+      textFormat: Text.PlainText
+      text: {
+        var bits = [qsTr("h/l pick · Enter press")]
+        if (row.actions.indexOf("bitbucket") >= 0) bits.push(qsTr("p Bitbucket"))
+        if (row.actions.indexOf("jenkins") >= 0) bits.push(qsTr("b Jenkins"))
+        if (row.actions.indexOf("jira") >= 0) bits.push(qsTr("t Jira"))
+        return bits.join("   ")
+      }
+      color: row.dim
+      wrapMode: Text.WordWrap
+      font.family: Style.font.family
+      font.pixelSize: Style.font.caption
     }
   }
 }
