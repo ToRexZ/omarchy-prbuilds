@@ -41,7 +41,9 @@ Item {
   readonly property color fg: Color.popups.text
   readonly property color dim: Qt.darker(fg, 1.6)
   readonly property string jiraKey: pr ? Model.jiraKey(pr.branch) : ""
-  readonly property string label: jiraKey !== "" ? jiraKey : (pr ? "PR-" + pr.id : "")
+  // Bitbucket's own "#1448" form: what titles, comments and the web UI use, so
+  // a reference like "supersedes #1448" can be matched against the list.
+  readonly property string prNumber: pr && pr.id !== undefined ? "#" + pr.id : ""
   readonly property string buildState: pr ? String(pr.buildState || "") : ""
   readonly property bool isDraft: pr ? pr.draft === true : false
   readonly property int approvals: pr ? (pr.approvals || 0) : 0
@@ -165,8 +167,21 @@ Item {
       }
 
       Text {
-        text: row.label
-        color: row.jiraKey !== "" ? Color.accent : row.dim
+        visible: row.jiraKey !== ""
+        textFormat: Text.PlainText
+        text: row.jiraKey
+        color: Color.accent
+        font.family: Style.font.family
+        font.pixelSize: Style.font.body
+      }
+
+      // Always shown, dim, beside the key. Without a key it is the only
+      // identifier, which replaces the old "PR-1448" fallback label.
+      Text {
+        visible: row.prNumber !== ""
+        textFormat: Text.PlainText
+        text: row.prNumber
+        color: row.dim
         font.family: Style.font.family
         font.pixelSize: Style.font.body
       }
