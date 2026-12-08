@@ -131,7 +131,8 @@ var GLYPH = {
   error:   "\uf071",  // warning
   approve: "\uf00c",  // check
   changes: "\uf040",  // pencil - changes requested
-  comment: "\uf075"   // speech bubble
+  comment: "\uf075",  // speech bubble
+  search:  "\uf002"   // magnifier - the panel's search line
 };
 
 function countByState(prs, state) {
@@ -363,8 +364,58 @@ function buildRows(prs, groupBy) {
   return rows;
 }
 
+// --- search ------------------------------------------------------------------
+// The panel's search line finds a pull request by ticket or by PR number:
+//   "1452" / "14"     PR number or ticket number, whichever starts with it
+//   "#1452", "PR-14"  PR number only
+//   "csw-45", "csw"   ticket key
+// Prefix rather than substring, because a number is typed left to right: "45"
+// should narrow to CSW-45xx, not also drag in CSW-1450 and PR #2451.
+function matchesQuery(pr, query) {
+  var q = String(query || "").replace(/\s+/g, "").toUpperCase();
+  if (q === "") return true;
+  if (!pr) return false;
+  var id = String(pr.id);
+
+  var prOnly = q.match(/^(?:#|PR-?)(\d*)$/);
+  if (prOnly) return id.indexOf(prOnly[1]) === 0;
+
+  var key = jiraKey(pr.branch);
+  if (/^\d+$/.test(q)) {
+    if (id.indexOf(q) === 0) return true;
+    return key !== "" && key.slice(key.lastIndexOf("-") + 1).indexOf(q) === 0;
+  }
+  return key !== "" && key.indexOf(q) === 0;
+}
+
+// Narrows a buildRows() list to the matching pull requests. Groups with no
+// match go, counts are redone, and every match is flattened to depth 0: its
+// parent may be filtered out, and a connector pointing at nothing reads as a
+// rendering bug. parentKey is kept so the expansion still names the parent.
+function filterRows(rows, query) {
+  if (String(query || "").trim() === "") return rows;
+  var out = [];
+  var group = null;
+  var hits = [];
+  function flush() {
+    if (!hits.length) return;
+    if (group) out.push({ type: "group", label: group.label, count: hits.length });
+    for (var h = 0; h < hits.length; h++)
+      out.push(Object.assign({}, hits[h], { depth: 0, last: h === hits.length - 1 }));
+  }
+  for (var i = 0; i < (rows || []).length; i++) {
+    var r = rows[i];
+    if (r.type === "group") { flush(); group = r; hits = []; continue; }
+    if (r.type === "pr" && matchesQuery(r.pr, query)) hits.push(r);
+  }
+  flush();
+  return out;
+}
+
 var API = {
   jiraKey: jiraKey,
+  matchesQuery: matchesQuery,
+  filterRows: filterRows,
   byId: byId,
   GLYPH: GLYPH,
   countByState: countByState,

@@ -92,6 +92,14 @@ field as raw JSON regardless of declared type.
   samples shows nothing rather than calling one build an average, and a failed container
   is never sampled — it did not take that long to build, it took that long to break.
 - **Drafts** are included and marked.
+- **Every row shows its PR number** (`CSW-4549 #1452`), Bitbucket's own `#` form, so a
+  title saying "supersedes #1448" can be matched against the list.
+- **Search by ticket or PR number.** `/` opens a search line; a digit or `#` opens it
+  already holding that character. `1452` or `45` matches a PR number *or* a ticket
+  number that starts with it, `#1452` / `PR-1452` only PR numbers, `csw-45` ticket keys.
+  Prefix, not substring, because a number is typed left to right. Matches are listed
+  flat under their group (a parent may be filtered out). Enter expands the first match,
+  Esc clears, a second Esc closes the panel.
 - **Polling** is adaptive: fast while building, slow when settled, paused when the
   session is idle. Conditional requests mean an unchanged poll costs a 304.
 - **A failed refresh never discards good data.** You get stale-but-true with an

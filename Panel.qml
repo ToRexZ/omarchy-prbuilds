@@ -44,7 +44,39 @@ Panel {
   readonly property int prCount: prs ? prs.length : 0
   readonly property bool refreshing: !!service && service.loading
 
-  readonly property var rows: Model.buildRows(prs, groupBy)
+  // Search by ticket or PR number. `/` opens the line; a digit or `#` opens it
+  // already holding that character, since a number is the common case.
+  property bool searching: false
+  property string query: ""
+  readonly property var rows: Model.filterRows(Model.buildRows(prs, groupBy), query)
+  readonly property int matchCount: {
+    var n = 0
+    for (var i = 0; i < rows.length; i++) if (rows[i].type === "pr") n++
+    return n
+  }
+
+  // Resets of query reach the search line; its edits come back through onTextChanged.
+  onQueryChanged: if (filterInput.text !== query) filterInput.text = query
+
+  function startSearch(seed) {
+    query = seed
+    searching = true
+    Qt.callLater(function () { filterInput.forceActiveFocus() })
+  }
+
+  function endSearch() {
+    searching = false
+    query = ""
+    Qt.callLater(function () { keyCatcher.forceActiveFocus() })
+  }
+
+  function openFirstMatch() {
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].type !== "pr") continue
+      if (expandedId !== rows[i].pr.id) toggleRow(rows[i].pr)
+      return
+    }
+  }
 
   property int expandedId: -1
   property var detailById: ({})
@@ -103,6 +135,9 @@ Panel {
       return
     }
     expandedId = -1
+    // A search is a question about this visit; reopening starts unfiltered.
+    searching = false
+    query = ""
     if (panelFlick) panelFlick.contentY = 0
     // Not an unconditional refresh: reopening the panel repeatedly would
     // otherwise hammer Bitbucket for data that is seconds old.
@@ -117,23 +152,26 @@ Panel {
     owner: root.barIdentity
     bar: root.bar
     open: root.opened
-    focusTarget: keyCatcher
+    // The panel re-focuses this whenever it regains the keyboard, so it has to
+    // follow the search line or a refocus would strand the typed query.
+    focusTarget: root.searching ? filterInput : keyCatcher
     contentWidth: panel.fittedContentWidth(Style.space(root.panelWidth))
     contentHeight: panel.fittedContentHeight(column.implicitHeight, Style.space(620))
 
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      // Constantly false today: there is no inline editor yet. Written out
-      // because PanelKeyCatcher takes keys before its descendants, so the day a
-      // filter field lands this must become `filterField.inputFocused` or Esc
-      // and the arrows will never reach it.
-      blocked: false
+      // PanelKeyCatcher takes keys before its descendants, so while the search
+      // line is open it must stand aside or it would eat j/k/h/l/x and Esc.
+      blocked: root.searching
 
       onCloseRequested: root.close()
       onTabRequested: function (d) { root.switchPanel(d) }
       onTextKey: function (t) {
-        if (String(t).toLowerCase() === "r" && root.service) root.service.refresh(true)
+        var s = String(t)
+        if (s.toLowerCase() === "r" && root.service) root.service.refresh(true)
+        else if (s === "/") root.startSearch("")
+        else if (s === "#" || /^[0-9]$/.test(s)) root.startSearch(s)
       }
 
       Flickable {
@@ -215,6 +253,86 @@ Panel {
           }
 
           PanelSeparator { width: parent.width }
+
+          // --- search ---------------------------------------------------------
+          // Only there while searching: an always-on empty field would cost a
+          // line on every open for something used now and then.
+          Item {
+            x: Style.space(8)
+            width: parent.width - Style.space(16)
+            visible: root.searching
+            implicitHeight: Math.max(searchGlyph.implicitHeight, filterInput.implicitHeight,
+                                     matchLabel.implicitHeight)
+
+            Text {
+              id: searchGlyph
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+              text: Model.GLYPH.search
+              color: root.dim
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+            }
+
+            Text {
+              id: matchLabel
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              textFormat: Text.PlainText
+              text: root.query.trim() === "" ? qsTr("Enter opens · Esc clears")
+                  : (root.matchCount === 1 ? qsTr("1 match") : qsTr("%1 matches").arg(root.matchCount))
+              color: root.dim
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+            }
+
+            FilterInput {
+              id: filterInput
+              anchors.left: searchGlyph.right
+              anchors.leftMargin: Style.space(10)
+              anchors.right: matchLabel.left
+              anchors.rightMargin: Style.space(10)
+              anchors.verticalCenter: parent.verticalCenter
+              keyHandler: searchKeys
+              color: root.fg
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+              onTextChanged: if (text !== root.query) root.query = text
+            }
+
+            Text {
+              anchors.fill: filterInput
+              verticalAlignment: Text.AlignVCenter
+              visible: filterInput.text === "" && !filterInput.preeditText
+              textFormat: Text.PlainText
+              text: qsTr("Ticket or PR number…")
+              color: root.dim
+              elide: Text.ElideRight
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+            }
+
+            // Sees every key before the search line; what it leaves unaccepted
+            // is typed. Esc clears and hands the keyboard back, so a second Esc
+            // closes the panel as usual.
+            Item {
+              id: searchKeys
+              Keys.onPressed: function (event) {
+                if (event.key === Qt.Key_Escape) {
+                  root.endSearch(); event.accepted = true
+                } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                  root.openFirstMatch(); event.accepted = true
+                } else if (event.key === Qt.Key_Backspace && root.query === "") {
+                  root.endSearch(); event.accepted = true
+                } else if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab
+                           || event.text === "/") {
+                  // `/` is what opened the line; pressed again it must not
+                  // become part of a query no ticket or PR number contains.
+                  event.accepted = true
+                }
+              }
+            }
+          }
 
           // --- states ---------------------------------------------------------
           Text {
@@ -327,6 +445,18 @@ Panel {
             }
           }
 
+          Text {
+            x: Style.space(8)
+            width: parent.width - Style.space(16)
+            visible: root.query.trim() !== "" && root.matchCount === 0 && root.prCount > 0
+            textFormat: Text.PlainText
+            text: qsTr("No open pull request matches %1.").arg(root.query.trim())
+            color: root.dim
+            wrapMode: Text.WordWrap
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+          }
+
           PanelSeparator { width: parent.width; visible: root.prCount > 0 }
 
           // --- footer ---------------------------------------------------------
@@ -363,7 +493,9 @@ Panel {
               color: root.dim
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
-              text: root.refreshing ? "  " + qsTr("refreshing…") : qsTr("r to refresh")
+              text: root.refreshing ? "  " + qsTr("refreshing…")
+                  : (root.searching ? qsTr("Esc to stop searching")
+                                    : qsTr("r to refresh  ·  / or a number to search"))
             }
           }
         }
